@@ -1,7 +1,12 @@
-import { useState, useRef, useEffect, useCallback } from "react";
+import { useState, useCallback } from "react";
 import { Plus, X, Search, ChevronRight, ChevronLeft } from "lucide-react";
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
+import {
+  Popover,
+  PopoverContent,
+  PopoverTrigger,
+} from "@/components/ui/popover";
 import { cn } from "@/lib/utils";
 import {
   type ActiveFilter,
@@ -27,11 +32,8 @@ export function AddFilterPopover({ onAdd }: AddFilterPopoverProps) {
   const [value, setValue] = useState("");
   const [key, setKey] = useState("");
   const [fieldSearch, setFieldSearch] = useState("");
-  const popoverRef = useRef<HTMLDivElement>(null);
-  const buttonRef = useRef<HTMLButtonElement>(null);
 
-  const resetAndClose = useCallback(() => {
-    setOpen(false);
+  const resetForm = useCallback(() => {
     setStep("field");
     setSelectedField(null);
     setOperator("contains");
@@ -40,21 +42,10 @@ export function AddFilterPopover({ onAdd }: AddFilterPopoverProps) {
     setFieldSearch("");
   }, []);
 
-  useEffect(() => {
-    if (!open) return;
-    const handler = (e: MouseEvent) => {
-      if (
-        popoverRef.current &&
-        !popoverRef.current.contains(e.target as Node) &&
-        buttonRef.current &&
-        !buttonRef.current.contains(e.target as Node)
-      ) {
-        resetAndClose();
-      }
-    };
-    document.addEventListener("mousedown", handler);
-    return () => document.removeEventListener("mousedown", handler);
-  }, [open, resetAndClose]);
+  const resetAndClose = useCallback(() => {
+    setOpen(false);
+    resetForm();
+  }, [resetForm]);
 
   const handleFieldSelect = useCallback((field: FilterFieldDef) => {
     setSelectedField(field);
@@ -91,26 +82,21 @@ export function AddFilterPopover({ onAdd }: AddFilterPopoverProps) {
   const needsValue = operator !== "exists" && operator !== "not_exists";
 
   return (
-    <div className="relative">
-      <Button
-        ref={buttonRef}
-        variant="outline"
-        size="sm"
-        className="h-8"
-        onClick={() => {
-          if (open) resetAndClose();
-          else setOpen(true);
-        }}
-      >
-        <Plus className="h-3.5 w-3.5 mr-1" />
-        Add Filter
-      </Button>
+    <Popover
+      open={open}
+      onOpenChange={(next) => {
+        setOpen(next);
+        if (!next) resetForm();
+      }}
+    >
+      <PopoverTrigger asChild>
+        <Button variant="outline" size="sm" className="h-8">
+          <Plus className="h-3.5 w-3.5 mr-1" />
+          Add Filter
+        </Button>
+      </PopoverTrigger>
 
-      {open && (
-        <div
-          ref={popoverRef}
-          className="absolute top-full left-0 mt-1 z-50 bg-popover border rounded-lg shadow-lg w-80"
-        >
+      <PopoverContent align="start" sideOffset={6} className="w-80 p-0">
           {step === "field" ? (
             <div>
               <div className="p-2 border-b">
@@ -276,9 +262,8 @@ export function AddFilterPopover({ onAdd }: AddFilterPopoverProps) {
               </div>
             </div>
           ) : null}
-        </div>
-      )}
-    </div>
+      </PopoverContent>
+    </Popover>
   );
 }
 
