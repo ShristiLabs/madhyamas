@@ -1612,41 +1612,45 @@ impl<'a> Pipeline<'a> {
             )
         };
 
-        if let Some(ref timed_client) = self.timed_client {
-            let method = http::Method::from_bytes(request_data.method.to_string().as_bytes())
-                .map_err(|e| Error::Proxy(format!("Invalid HTTP method: {}", e)))?;
-            let uri: http::Uri = request_data.url.parse().map_err(|e| {
-                Error::Proxy(format!(
-                    "Invalid upstream URL '{}': {}",
-                    request_data.url, e
-                ))
-            })?;
+        let use_upstream_proxy = self.config.upstream_proxy_active()
+            && !self.config.should_bypass_upstream(&request_data.host);
+        if !use_upstream_proxy {
+            if let Some(ref timed_client) = self.timed_client {
+                let method = http::Method::from_bytes(request_data.method.to_string().as_bytes())
+                    .map_err(|e| Error::Proxy(format!("Invalid HTTP method: {}", e)))?;
+                let uri: http::Uri = request_data.url.parse().map_err(|e| {
+                    Error::Proxy(format!(
+                        "Invalid upstream URL '{}': {}",
+                        request_data.url, e
+                    ))
+                })?;
 
-            let mut builder = http::Request::builder().method(method).uri(uri);
-            for (key, value) in &request_data.headers {
-                if !is_hop_by_hop_or_host(key) {
-                    if let (Ok(name), Ok(val)) = (
-                        http::header::HeaderName::from_bytes(key.as_bytes()),
-                        http::header::HeaderValue::from_str(value),
-                    ) {
-                        builder = builder.header(name, val);
+                let mut builder = http::Request::builder().method(method).uri(uri);
+                for (key, value) in &request_data.headers {
+                    if !is_hop_by_hop_or_host(key) {
+                        if let (Ok(name), Ok(val)) = (
+                            http::header::HeaderName::from_bytes(key.as_bytes()),
+                            http::header::HeaderValue::from_str(value),
+                        ) {
+                            builder = builder.header(name, val);
+                        }
                     }
                 }
+
+                let body_bytes = request_data
+                    .body
+                    .as_ref()
+                    .map(|b| bytes::Bytes::copy_from_slice(b))
+                    .unwrap_or_default();
+                let req = builder.body(body_bytes).map_err(|e| {
+                    Error::Proxy(format!("Failed to build upstream request: {}", e))
+                })?;
+
+                let (resp, timing) = timed_client.send(req).await.inspect_err(|e| {
+                    tracing::error!("Upstream request to {} failed: {}", request_data.url, e);
+                })?;
+                return Ok((UpstreamResponse::Hyper(resp), timing));
             }
-
-            let body_bytes = request_data
-                .body
-                .as_ref()
-                .map(|b| bytes::Bytes::copy_from_slice(b))
-                .unwrap_or_default();
-            let req = builder
-                .body(body_bytes)
-                .map_err(|e| Error::Proxy(format!("Failed to build upstream request: {}", e)))?;
-
-            let (resp, timing) = timed_client.send(req).await.inspect_err(|e| {
-                tracing::error!("Upstream request to {} failed: {}", request_data.url, e);
-            })?;
-            return Ok((UpstreamResponse::Hyper(resp), timing));
         }
 
         // Fallback path (upstream proxy chaining or uninstrumented tests).

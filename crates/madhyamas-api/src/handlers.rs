@@ -737,17 +737,9 @@ pub struct PatchConfigRequest {
 
     /// Upstream (external) proxy chaining configuration.
     ///
-    /// When provided, updates the upstream proxy settings. The HTTP
-    /// forwarding path (reqwest) picks up the change on the next request
-    /// (the client is rebuilt when the engine detects a config change).
-    /// Raw TCP tunneling (CONNECT/passthrough) reads the live config on
-    /// each connection, so changes take effect immediately for new
-    /// connections.
-    ///
-    /// Note: changing the upstream proxy protocol/host/port requires a
-    /// restart for the reqwest client to pick up the new proxy (the
-    /// client is built once at engine startup). The bypass list and
-    /// auth credentials are read live and don't require a restart.
+    /// Changes to enabled/protocol/host/port/auth and `no_proxy_hosts` take
+    /// effect immediately for subsequent requests — the proxy engine rebuilds
+    /// its upstream HTTP client lazily whenever the config changes.
     pub upstream_proxy: Option<UpstreamProxyPatch>,
 
     /// IP allowlist for the proxy and API listeners.

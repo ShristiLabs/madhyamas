@@ -232,7 +232,6 @@ function GeneralTab() {
         max_requests: config.max_requests,
         verbose: config.verbose,
         public_ip: config.public_ip || null,
-        passthrough_domains: config.passthrough_domains ?? [],
         enable_h2_downstream: config.enable_h2_downstream,
       });
       toast({ description: "Configuration saved successfully." });
@@ -413,18 +412,21 @@ function UpstreamProxyTab() {
         .map((s) => s.trim())
         .filter((s) => s.length > 0);
 
+      const upstreamPayload: Record<string, unknown> = {
+        enabled: cfg.enabled,
+        protocol: cfg.protocol,
+        host: cfg.host,
+        port: cfg.port ? parseInt(cfg.port) : 0,
+        auth_username: cfg.auth_enabled ? cfg.username || null : null,
+        no_proxy_hosts: noProxyHosts,
+      };
+      if (!cfg.auth_enabled) {
+        upstreamPayload.auth_password = null;
+      } else if (cfg.password) {
+        upstreamPayload.auth_password = cfg.password;
+      }
       await apiPatch("/config", {
-        upstream_proxy: {
-          enabled: cfg.enabled,
-          protocol: cfg.protocol,
-          host: cfg.host,
-          port: cfg.port ? parseInt(cfg.port) : 0,
-          auth_username: cfg.auth_enabled
-            ? cfg.username || null
-            : null,
-          auth_password: cfg.auth_enabled ? cfg.password || null : null,
-          no_proxy_hosts: noProxyHosts,
-        },
+        upstream_proxy: upstreamPayload,
       });
       toast({ description: "Upstream proxy settings saved." });
       // Clear the password field after save (it's write-only).

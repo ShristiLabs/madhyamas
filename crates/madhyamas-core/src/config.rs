@@ -1270,11 +1270,16 @@ impl ProxyConfig {
     }
 
     /// Check if a host should be SSL-passed-through (not intercepted).
-    /// Uses suffix matching so "example.com" matches "api.example.com".
+    /// Case-insensitive suffix matching so "example.com" (or "*.example.com")
+    /// matches "api.example.com".
     pub fn should_passthrough(&self, host: &str) -> bool {
-        let host = host.trim_end_matches('.');
+        let host = host.trim().trim_end_matches('.').to_ascii_lowercase();
+        if host.is_empty() {
+            return false;
+        }
         self.passthrough_domains.iter().any(|d| {
-            let d = d.trim().trim_end_matches('.');
+            let d = d.trim().trim_end_matches('.').to_ascii_lowercase();
+            let d = d.strip_prefix("*.").unwrap_or(&d);
             !d.is_empty() && (host == d || host.ends_with(&format!(".{}", d)))
         })
     }

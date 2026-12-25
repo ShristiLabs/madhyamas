@@ -137,24 +137,94 @@ pub enum ProxyCredentials {
     ProxyBearer(String),
 }
 
+/// Key identifying when the upstream `reqwest::Client` must be rebuilt
+/// after a live `PATCH /api/config` update to `upstream_proxy`.
+#[derive(Clone, PartialEq, Eq)]
+struct UpstreamClientKey {
+    enabled: bool,
+    protocol: String,
+    host: String,
+    port: u16,
+    auth_username: Option<String>,
+    auth_password: Option<String>,
+}
+
+impl From<&crate::config::UpstreamProxyConfig> for UpstreamClientKey {
+    fn from(cfg: &crate::config::UpstreamProxyConfig) -> Self {
+        Self {
+            enabled: cfg.enabled,
+            protocol: cfg.protocol.clone(),
+            host: cfg.host.clone(),
+            port: cfg.port,
+            auth_username: cfg.auth_username.clone(),
+            auth_password: cfg.auth_password.clone(),
+        }
+    }
+}
+
+struct UpstreamClients {
+    key: UpstreamClientKey,
+    http_client: reqwest::Client,
+}
+
+fn build_reqwest_client(
+    upstream_cfg: &crate::config::UpstreamProxyConfig,
+) -> crate::Result<reqwest::Client> {
+    let mut client_builder = reqwest::Client::builder()
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(std::time::Duration::from_secs(30))
+        .pool_idle_timeout(std::time::Duration::from_secs(90))
+        .pool_max_idle_per_host(20)
+        .gzip(false)
+        .deflate(false)
+        .brotli(false);
+
+    if let Some(proxy_url) = upstream_cfg.proxy_url()? {
+        info!(
+            "Upstream proxy chaining enabled: {} (protocol={}, auth={})",
+            proxy_url,
+            upstream_cfg.protocol,
+            if upstream_cfg.auth_enabled() {
+                "yes"
+            } else {
+                "no"
+            }
+        );
+        let mut proxy = reqwest::Proxy::all(&proxy_url)
+            .map_err(|e| Error::Proxy(format!("Failed to configure upstream proxy: {}", e)))?;
+        if upstream_cfg.auth_enabled() {
+            proxy = proxy.basic_auth(
+                upstream_cfg.auth_username.as_deref().unwrap_or(""),
+                upstream_cfg.auth_password.as_deref().unwrap_or(""),
+            );
+        }
+        client_builder = client_builder.proxy(proxy);
+    } else {
+        // No upstream proxy configured — explicitly disable system proxy
+        // detection to avoid feedback loops and unexpected routing.
+        client_builder = client_builder.no_proxy();
+    }
+
+    client_builder
+        .build()
+        .map_err(|e| Error::Proxy(format!("Failed to create HTTP client: {}", e)))
+}
+
 /// Proxy engine state
 pub struct ProxyEngine {
     /// Shared, live-updatable configuration. The same `Arc<RwLock<ProxyConfig>>`
-    /// is held by the API layer so that config changes (e.g. passthrough domains
-    /// added via the web UI) are immediately visible to the proxy engine.
+    /// is held by the API layer so that config changes (e.g. passthrough domains,
+    /// intercept_https, upstream_proxy) are immediately visible to the proxy engine.
     config: Arc<RwLock<ProxyConfig>>,
     cert_manager: Arc<CertificateManager>,
     traffic_store: Arc<dyn TrafficStoreBackend + Send + Sync>,
-    /// Shared HTTP client for upstream forwarding. Reused across all requests
-    /// for connection pooling, TLS session resumption, and HTTP/2 multiplexing.
-    /// Creating a new client per request (as done previously) causes many
-    /// servers to rate-limit or reject connections, and prevents HTTP/2
-    /// stream multiplexing.
-    http_client: reqwest::Client,
-    /// Instrumented HTTP/1.1 + HTTP/2 client capturing real DNS, TCP, TLS,
-    /// request-send, and TTFB timings for direct upstream connections.
-    /// `None` when upstream proxy chaining is enabled (falls back to `http_client`).
-    timed_client: Option<Arc<crate::proxy::timed_client::TimedHttpClient>>,
+    /// Shared HTTP client for upstream forwarding (automatically rebuilt when
+    /// `upstream_proxy` changes via `PATCH /api/config`).
+    upstream_clients: RwLock<UpstreamClients>,
+    /// Instrumented direct HTTP/1.1 + HTTP/2 client capturing real DNS, TCP,
+    /// TLS, request-send, and TTFB timings. Used whenever upstream proxy
+    /// chaining is disabled or bypassed by `no_proxy_hosts`.
+    timed_client: Arc<crate::proxy::timed_client::TimedHttpClient>,
     mock_manager: OnceLock<Arc<MockManager>>,
     rewrite_manager: OnceLock<Arc<RewriteManager>>,
     breakpoint_manager: OnceLock<Arc<BreakpointManager>>,
@@ -244,56 +314,18 @@ impl ProxyEngine {
         //   per-call in the pipeline so long-lived SSE / streaming responses
         //   (e.g. text/event-stream) are never killed at 120s.
         let upstream_cfg = config.read().upstream_proxy.clone();
-        let mut client_builder = reqwest::Client::builder()
-            .redirect(reqwest::redirect::Policy::none())
-            .connect_timeout(std::time::Duration::from_secs(30))
-            .pool_idle_timeout(std::time::Duration::from_secs(90))
-            .pool_max_idle_per_host(20)
-            .gzip(false)
-            .deflate(false)
-            .brotli(false);
-
-        if let Some(proxy_url) = upstream_cfg.proxy_url()? {
-            info!(
-                "Upstream proxy chaining enabled: {} (protocol={}, auth={})",
-                proxy_url,
-                upstream_cfg.protocol,
-                if upstream_cfg.auth_enabled() {
-                    "yes"
-                } else {
-                    "no"
-                }
-            );
-            let mut proxy = reqwest::Proxy::all(&proxy_url)
-                .map_err(|e| Error::Proxy(format!("Failed to configure upstream proxy: {}", e)))?;
-            if upstream_cfg.auth_enabled() {
-                proxy = proxy.basic_auth(
-                    upstream_cfg.auth_username.as_deref().unwrap_or(""),
-                    upstream_cfg.auth_password.as_deref().unwrap_or(""),
-                );
-            }
-            client_builder = client_builder.proxy(proxy);
-        } else {
-            // No upstream proxy configured — explicitly disable system proxy
-            // detection to avoid feedback loops and unexpected routing.
-            client_builder = client_builder.no_proxy();
-        }
-
-        let timed_client = if upstream_cfg.proxy_url()?.is_none() {
-            Some(Arc::new(crate::proxy::timed_client::TimedHttpClient::new()))
-        } else {
-            None
-        };
-
-        let http_client = client_builder
-            .build()
-            .map_err(|e| Error::Proxy(format!("Failed to create HTTP client: {}", e)))?;
+        let http_client = build_reqwest_client(&upstream_cfg)?;
+        let timed_client = Arc::new(crate::proxy::timed_client::TimedHttpClient::new());
+        let upstream_clients = RwLock::new(UpstreamClients {
+            key: UpstreamClientKey::from(&upstream_cfg),
+            http_client,
+        });
 
         Ok(Arc::new(Self {
             config,
             cert_manager,
             traffic_store,
-            http_client,
+            upstream_clients,
             timed_client,
             mock_manager: OnceLock::new(),
             rewrite_manager: OnceLock::new(),
@@ -320,16 +352,51 @@ impl ProxyEngine {
         }))
     }
 
+    /// Return the current upstream `reqwest::Client`, transparently rebuilding
+    /// it if `upstream_proxy` settings changed at runtime via `PATCH /api/config`.
+    fn current_http_client(
+        &self,
+        upstream_cfg: &crate::config::UpstreamProxyConfig,
+    ) -> reqwest::Client {
+        let desired_key = UpstreamClientKey::from(upstream_cfg);
+        {
+            let guard = self.upstream_clients.read();
+            if guard.key == desired_key {
+                return guard.http_client.clone();
+            }
+        }
+        let mut guard = self.upstream_clients.write();
+        if guard.key == desired_key {
+            return guard.http_client.clone();
+        }
+        match build_reqwest_client(upstream_cfg) {
+            Ok(client) => {
+                info!("Rebuilt upstream HTTP client after live config change");
+                guard.key = desired_key;
+                guard.http_client = client.clone();
+                client
+            }
+            Err(e) => {
+                warn!(
+                    "Failed to rebuild upstream HTTP client after config change (keeping previous): {}",
+                    e
+                );
+                guard.http_client.clone()
+            }
+        }
+    }
+
     /// Build a [`Pipeline`] borrowing the shared engine state for processing
     /// one or more requests on a connection.
     fn pipeline(&self) -> Pipeline<'_> {
         // Snapshot the current config so the pipeline sees live updates
-        // (e.g. passthrough domains added via the API) while still borrowing
-        // the other shared state for the connection's lifetime.
+        // (e.g. passthrough domains, intercept_https, upstream_proxy) while
+        // still borrowing the other shared state for the connection's lifetime.
         let config = self.config.read().clone();
+        let http_client = self.current_http_client(&config.upstream_proxy);
         Pipeline::new(
             config,
-            self.http_client.clone(),
+            http_client,
             &*self.traffic_store,
             &self.traffic_tx,
             self.mock_manager.get(),
@@ -347,7 +414,7 @@ impl ProxyEngine {
             self.metrics_collector.get(),
             self.memory_manager.get(),
         )
-        .with_timed_client(self.timed_client.clone())
+        .with_timed_client(Some(self.timed_client.clone()))
     }
 
     /// Set the mock manager
@@ -964,11 +1031,23 @@ impl ProxyEngine {
 
         info!("HTTPS CONNECT: {}:{}", host, port);
 
-        // Check if this host is in the SSL passthrough exclusion list.
-        // If so, tunnel the connection directly without TLS interception.
-        // We read the shared config so live updates from the API are honored.
-        if self.config.read().should_passthrough(host) {
-            info!("SSL passthrough for {}:{}", host, port);
+        // Check if HTTPS interception is disabled or this host is in the SSL
+        // passthrough exclusion list. If so, tunnel the connection directly
+        // without TLS interception. We read the shared config so live updates
+        // from the API take effect immediately for new connections.
+        let (intercept_https, should_passthrough) = {
+            let cfg = self.config.read();
+            (cfg.intercept_https, cfg.should_passthrough(host))
+        };
+        if !intercept_https || should_passthrough {
+            if !intercept_https {
+                info!(
+                    "HTTPS interception disabled — passthrough for {}:{}",
+                    host, port
+                );
+            } else {
+                info!("SSL passthrough for {}:{}", host, port);
+            }
             return self
                 .handle_passthrough_tunnel(
                     client_socket,
@@ -1622,9 +1701,9 @@ impl ProxyEngine {
             // borrows from these local Arcs for the task's lifetime.
             let traffic_store = self.traffic_store.clone();
             let traffic_tx = self.traffic_tx.clone();
-            let http_client = self.http_client.clone();
-            let timed_client = self.timed_client.clone();
             let config = self.config.read().clone();
+            let http_client = self.current_http_client(&config.upstream_proxy);
+            let timed_client = Some(self.timed_client.clone());
             let mock_manager = self.mock_manager.get().cloned();
             let rewrite_manager = self.rewrite_manager.get().cloned();
             let breakpoint_manager = self.breakpoint_manager.get().cloned();
