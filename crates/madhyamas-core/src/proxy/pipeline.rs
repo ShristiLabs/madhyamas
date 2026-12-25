@@ -1322,7 +1322,10 @@ impl<'a> Pipeline<'a> {
                     }
 
                     let frame_head = format!("{:x}\r\n", chunk.len());
-                    if client_stream.write_all(frame_head.as_bytes()).await.is_err()
+                    if client_stream
+                        .write_all(frame_head.as_bytes())
+                        .await
+                        .is_err()
                         || client_stream.write_all(&chunk).await.is_err()
                         || client_stream.write_all(b"\r\n").await.is_err()
                         || client_stream.flush().await.is_err()

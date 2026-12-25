@@ -1492,7 +1492,10 @@ impl ProxyEngine {
                     break;
                 }
                 if req_buf.len() > MAX_HEADER_BYTES {
-                    debug!("TLS request headers exceeded {} bytes for {}", MAX_HEADER_BYTES, host);
+                    debug!(
+                        "TLS request headers exceeded {} bytes for {}",
+                        MAX_HEADER_BYTES, host
+                    );
                     return Ok(());
                 }
             }

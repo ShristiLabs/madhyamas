@@ -265,7 +265,10 @@ impl RewriteManager {
                 continue;
             }
 
-            if !rule.condition.matches_response_with_request(request, response) {
+            if !rule
+                .condition
+                .matches_response_with_request(request, response)
+            {
                 continue;
             }
 

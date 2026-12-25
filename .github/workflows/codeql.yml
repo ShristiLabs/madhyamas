@@ -42,6 +42,7 @@ jobs:
       # Without repo access, Rust autobuild cannot fetch the private
       # licensing-core dependency and the analysis extracts almost nothing.
       - name: Configure private licensing repo access
+        if: matrix.language == 'rust'
         uses: ./.github/actions/configure-licensing-repo
         with:
           token: ${{ secrets.LICENSING_TOKEN }}
