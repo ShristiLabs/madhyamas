@@ -183,6 +183,7 @@ export function TrafficList({
     count: sortedTraffic.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
+    getItemKey: (index) => sortedTraffic[index]?.id ?? index,
     overscan: 16,
   })
 
@@ -227,13 +228,12 @@ export function TrafficList({
             return (
               <div
                 key={entry.id}
-                data-index={virtualRow.index}
-                ref={virtualizer.measureElement}
                 style={{
                   position: "absolute",
                   top: 0,
                   left: 0,
                   width: "100%",
+                  height: ROW_HEIGHT,
                   transform: `translateY(${Math.round(virtualRow.start)}px)`,
                 }}
               >

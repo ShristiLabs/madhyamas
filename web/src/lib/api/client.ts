@@ -147,12 +147,47 @@ function buildUrl(path: string): string {
   return `${API_BASE}${sep}${path}`;
 }
 
+/** Default timeout for API requests (ms) so stalled backend calls don't hang UI indefinitely. */
+const DEFAULT_TIMEOUT_MS = 30_000;
+
+/**
+ * Execute `fetch` with a default timeout (respecting any caller-supplied `AbortSignal`).
+ * Always clears the timer once headers arrive (or on error/abort).
+ */
+async function fetchWithTimeout(
+  url: string,
+  init: RequestInit,
+  timeoutMs: number = DEFAULT_TIMEOUT_MS,
+): Promise<Response> {
+  const controller = new AbortController();
+  const callerSignal = init.signal;
+  const onCallerAbort = () => controller.abort(callerSignal?.reason);
+  if (callerSignal) {
+    if (callerSignal.aborted) {
+      controller.abort(callerSignal.reason);
+    } else {
+      callerSignal.addEventListener('abort', onCallerAbort, { once: true });
+    }
+  }
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`Request timed out after ${timeoutMs}ms`));
+  }, timeoutMs);
+  try {
+    return await fetch(url, { ...init, signal: controller.signal });
+  } finally {
+    clearTimeout(timer);
+    if (callerSignal) {
+      callerSignal.removeEventListener('abort', onCallerAbort);
+    }
+  }
+}
+
 /** Attempt a token refresh. Returns true on success. */
 async function attemptRefresh(): Promise<boolean> {
   const refreshToken = getRefreshToken();
   if (!refreshToken) return false;
   try {
-    const res = await fetch(buildUrl('/auth/refresh'), {
+    const res = await fetchWithTimeout(buildUrl('/auth/refresh'), {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ refresh_token: refreshToken }),
@@ -205,7 +240,7 @@ async function checkResponse(res: Response, retry?: () => Promise<Response>): Pr
 
 /** Perform a GET request and parse the response as JSON. */
 export async function apiGet<T>(path: string, init?: RequestInit): Promise<T> {
-  const doFetch = () => fetch(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init) });
+  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init) });
   const res = await doFetch();
   await checkResponse(res, doFetch);
   return res.json() as Promise<T>;
@@ -213,7 +248,7 @@ export async function apiGet<T>(path: string, init?: RequestInit): Promise<T> {
 
 /** Perform a GET request and return the response as text. */
 export async function apiGetText(path: string, init?: RequestInit): Promise<string> {
-  const doFetch = () => fetch(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init) });
+  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init) });
   const res = await doFetch();
   await checkResponse(res, doFetch);
   return res.text();
@@ -221,7 +256,7 @@ export async function apiGetText(path: string, init?: RequestInit): Promise<stri
 
 /** Perform a GET request and return the raw `Response` (e.g. for blob downloads). */
 export async function apiGetRaw(path: string, init?: RequestInit): Promise<Response> {
-  const doFetch = () => fetch(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init) });
+  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init) });
   const res = await doFetch();
   await checkResponse(res, doFetch);
   return res;
@@ -229,7 +264,7 @@ export async function apiGetRaw(path: string, init?: RequestInit): Promise<Respo
 
 /** Perform a POST request with a JSON body and parse the response as JSON. */
 export async function apiPost<T>(path: string, body?: unknown, init?: RequestInit): Promise<T> {
-  const doFetch = () => fetch(buildUrl(path), {
+  const doFetch = () => fetchWithTimeout(buildUrl(path), {
     ...init,
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...buildHeaders(init) },
@@ -249,7 +284,7 @@ export async function apiPost<T>(path: string, body?: unknown, init?: RequestIni
 
 /** Perform a POST request without parsing the response (fire-and-forget). */
 export async function apiPostVoid(path: string, body?: unknown, init?: RequestInit): Promise<void> {
-  const doFetch = () => fetch(buildUrl(path), {
+  const doFetch = () => fetchWithTimeout(buildUrl(path), {
     ...init,
     method: 'POST',
     headers: { 'Content-Type': 'application/json', ...buildHeaders(init) },
@@ -261,7 +296,7 @@ export async function apiPostVoid(path: string, body?: unknown, init?: RequestIn
 
 /** Perform a PUT request with a JSON body and parse the response as JSON. */
 export async function apiPut<T>(path: string, body?: unknown, init?: RequestInit): Promise<T> {
-  const doFetch = () => fetch(buildUrl(path), {
+  const doFetch = () => fetchWithTimeout(buildUrl(path), {
     ...init,
     method: 'PUT',
     headers: { 'Content-Type': 'application/json', ...buildHeaders(init) },
@@ -281,7 +316,7 @@ export async function apiPut<T>(path: string, body?: unknown, init?: RequestInit
 
 /** Perform a PATCH request with a JSON body and parse the response as JSON. */
 export async function apiPatch<T>(path: string, body?: unknown, init?: RequestInit): Promise<T> {
-  const doFetch = () => fetch(buildUrl(path), {
+  const doFetch = () => fetchWithTimeout(buildUrl(path), {
     ...init,
     method: 'PATCH',
     headers: { 'Content-Type': 'application/json', ...buildHeaders(init) },
@@ -301,7 +336,7 @@ export async function apiPatch<T>(path: string, body?: unknown, init?: RequestIn
 
 /** Perform a DELETE request and parse the response as JSON (if any). */
 export async function apiDelete<T>(path: string, init?: RequestInit): Promise<T> {
-  const doFetch = () => fetch(buildUrl(path), { ...init, method: 'DELETE', headers: buildHeaders(init) });
+  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'DELETE', headers: buildHeaders(init) });
   const res = await doFetch();
   await checkResponse(res, doFetch);
   if (res.status === 204) {
@@ -316,7 +351,7 @@ export async function apiDelete<T>(path: string, init?: RequestInit): Promise<T>
 
 /** Perform a DELETE request without parsing the response. */
 export async function apiDeleteVoid(path: string, init?: RequestInit): Promise<void> {
-  const doFetch = () => fetch(buildUrl(path), { ...init, method: 'DELETE', headers: buildHeaders(init) });
+  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'DELETE', headers: buildHeaders(init) });
   const res = await doFetch();
   await checkResponse(res, doFetch);
 }

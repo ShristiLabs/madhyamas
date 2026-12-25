@@ -94,6 +94,7 @@ export function TrafficTimeline({ traffic, selectedId, onSelect }: TrafficTimeli
     count: sorted.length,
     getScrollElement: () => scrollRef.current,
     estimateSize: () => ROW_HEIGHT,
+    getItemKey: (index) => sorted[index]?.id ?? index,
     overscan: 16,
   })
 
@@ -170,13 +171,12 @@ export function TrafficTimeline({ traffic, selectedId, onSelect }: TrafficTimeli
             return (
               <div
                 key={entry.id}
-                data-index={virtualRow.index}
-                ref={virtualizer.measureElement}
                 style={{
                   position: "absolute",
                   top: 0,
                   left: 0,
                   width: "100%",
+                  height: ROW_HEIGHT,
                   transform: `translateY(${Math.round(virtualRow.start)}px)`,
                 }}
               >

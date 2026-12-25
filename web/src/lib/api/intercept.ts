@@ -477,7 +477,7 @@ export function useClearMockHitHistory() {
   const queryClient = useQueryClient();
   return useMutation({
     mutationFn: async (): Promise<void> => {
-      return apiPostVoid('/mocks/analytics/clear');
+      return apiPostVoid('/mocks/history/clear');
     },
     onSuccess: () => {
       queryClient.invalidateQueries({ queryKey: ['mock-analytics'] });

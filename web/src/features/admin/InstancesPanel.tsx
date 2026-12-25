@@ -12,7 +12,7 @@ export function InstancesPanel() {
   const { data, isLoading, isError } = useQuery({
     queryKey: ["admin-instances"],
     queryFn: listInstancesApi,
-    refetchInterval: 10000,
+    refetchInterval: (query) => (query.state.error ? false : 10000),
     retry: false,
   })
 

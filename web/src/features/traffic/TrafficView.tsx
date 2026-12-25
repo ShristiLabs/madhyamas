@@ -179,11 +179,22 @@ export function TrafficView({ deviceFilter, onClearDeviceFilter }: TrafficViewPr
   const filteredTraffic = useMemo(() => {
     if (!traffic) return []
     let result = applyFilters(traffic, activeFilters)
+    const q = search.trim().toLowerCase()
+    if (q) {
+      result = result.filter(
+        (t) =>
+          t.request.url.toLowerCase().includes(q)
+          || t.request.host.toLowerCase().includes(q)
+          || t.request.path.toLowerCase().includes(q)
+          || t.request.method.toLowerCase().includes(q)
+          || (t.response ? String(t.response.status_code).includes(q) : false),
+      )
+    }
     if (showOnlyFocused && focusHosts && focusHosts.length > 0) {
       result = result.filter((t) => hostMatchesAnyPattern(t.request.host, focusHosts))
     }
     return result
-  }, [traffic, activeFilters, showOnlyFocused, focusHosts])
+  }, [traffic, activeFilters, search, showOnlyFocused, focusHosts])
 
   const listEntry = useMemo(() => {
     if (!traffic || !selectedId) return null
