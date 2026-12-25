@@ -246,7 +246,7 @@ impl RewriteManager {
     /// see [`crate::intercept::device_scope_applies`].
     pub fn rewrite_response(
         &self,
-        _request: &RequestData,
+        request: &RequestData,
         response: &mut ResponseData,
         device_id: Option<&str>,
     ) {
@@ -265,12 +265,7 @@ impl RewriteManager {
                 continue;
             }
 
-            if !rule.condition.matches_response(
-                response.status_code,
-                &response.headers,
-                response.body.as_deref(),
-                response.content_type.as_deref(),
-            ) {
+            if !rule.condition.matches_response_with_request(request, response) {
                 continue;
             }
 
@@ -388,10 +383,34 @@ impl RewriteManager {
                 replacement,
             } => {
                 if let Some(body) = &response.body {
-                    if let Ok(body_str) = std::str::from_utf8(body) {
+                    let encoding = response
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                        .map(|(_, v)| v.to_ascii_lowercase());
+                    let mut scratch_headers = std::collections::HashMap::new();
+                    let decoded = if let Some(ref enc) = encoding {
+                        crate::proxy::pipeline::Pipeline::decompress_body(
+                            Some(enc.as_str()),
+                            body.clone(),
+                            &mut scratch_headers,
+                        )
+                        .unwrap_or_else(|| body.clone())
+                    } else {
+                        body.clone()
+                    };
+                    if let Ok(body_str) = std::str::from_utf8(&decoded) {
                         let new_body = regex_cache::replace_all(pattern, body_str, replacement);
                         if new_body != body_str {
                             response.body = Some(new_body.into_bytes());
+                            if encoding.is_some() {
+                                response
+                                    .headers
+                                    .retain(|k, _| !k.eq_ignore_ascii_case("content-encoding"));
+                            }
+                            response
+                                .headers
+                                .retain(|k, _| !k.eq_ignore_ascii_case("content-length"));
                         }
                     }
                 }

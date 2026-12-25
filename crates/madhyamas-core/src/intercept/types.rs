@@ -98,7 +98,7 @@ impl MatchCondition {
     ) -> bool {
         match self {
             MatchCondition::All => true,
-            MatchCondition::UrlPattern { pattern } => regex_cache::is_match(pattern, url),
+            MatchCondition::UrlPattern { pattern } => match_url_pattern(pattern, url),
             MatchCondition::Method { method: m } => method.eq_ignore_ascii_case(m),
             MatchCondition::Header { name, value } => headers.iter().any(|(k, v)| {
                 k.eq_ignore_ascii_case(name) && value.as_ref().is_none_or(|expected| v == expected)
@@ -253,6 +253,64 @@ impl MatchCondition {
         }
     }
 
+    /// Check if this condition matches a response **with** its originating
+    /// request context.
+    ///
+    /// Response-specific conditions (`StatusCode`, `ContentType`,
+    /// `BodyPattern`, `Header`, `HeaderPattern`, `JsonPath`, `JsonPathPattern`)
+    /// are evaluated against the response, while request-specific conditions
+    /// (`UrlPattern`, `Method`, `Host`, `PathPattern`, `QueryParam`, etc.) are
+    /// evaluated against the request. Logical combinators (`And`, `Or`, `Not`)
+    /// recurse so mixed conditions work naturally on response rules.
+    pub fn matches_response_with_request(
+        &self,
+        request: &crate::traffic::RequestData,
+        response: &crate::traffic::ResponseData,
+    ) -> bool {
+        match self {
+            MatchCondition::And { conditions } => conditions
+                .iter()
+                .all(|c| c.matches_response_with_request(request, response)),
+            MatchCondition::Or { conditions } => conditions
+                .iter()
+                .any(|c| c.matches_response_with_request(request, response)),
+            MatchCondition::Not { condition } => {
+                !condition.matches_response_with_request(request, response)
+            }
+            MatchCondition::All => true,
+            MatchCondition::StatusCode { .. }
+            | MatchCondition::Header { .. }
+            | MatchCondition::HeaderPattern { .. }
+            | MatchCondition::BodyPattern { .. }
+            | MatchCondition::ContentType { .. }
+            | MatchCondition::JsonPath { .. }
+            | MatchCondition::JsonPathPattern { .. } => self.matches_response(
+                response.status_code,
+                &response.headers,
+                response.body.as_deref(),
+                response.content_type.as_deref(),
+            ),
+            MatchCondition::UrlPattern { .. }
+            | MatchCondition::Method { .. }
+            | MatchCondition::QueryParam { .. }
+            | MatchCondition::QueryParamPattern { .. }
+            | MatchCondition::GraphQLOperation { .. }
+            | MatchCondition::GraphQLType { .. }
+            | MatchCondition::GraphQLVariable { .. }
+            | MatchCondition::PathSegment { .. }
+            | MatchCondition::PathPattern { .. }
+            | MatchCondition::Host { .. }
+            | MatchCondition::Port { .. }
+            | MatchCondition::Scheme { .. } => self.matches_request(
+                &request.url,
+                &request.method.to_string(),
+                &request.headers,
+                request.body.as_deref(),
+                request.content_type.as_deref(),
+            ),
+        }
+    }
+
     /// Check if this condition matches a response
     pub fn matches_response(
         &self,
@@ -392,6 +450,30 @@ pub enum InterceptDecision {
     },
     /// Close the connection
     Close,
+}
+
+/// Match a URL pattern as a regex first (preserving full regex compatibility),
+/// falling back to simple wildcard glob matching (`*` → `.*`, `?` → `.`) when
+/// the pattern is not valid regex (e.g. `*/api/v1/sso/launch`).
+fn match_url_pattern(pattern: &str, url: &str) -> bool {
+    if let Some(re) = regex_cache::cached_regex(pattern) {
+        return re.is_match(url);
+    }
+    let mut glob_re = String::with_capacity(pattern.len() + 4);
+    glob_re.push('^');
+    for ch in pattern.chars() {
+        match ch {
+            '*' => glob_re.push_str(".*"),
+            '?' => glob_re.push('.'),
+            '.' | '+' | '(' | ')' | '[' | ']' | '{' | '}' | '^' | '$' | '|' | '\\' => {
+                glob_re.push('\\');
+                glob_re.push(ch);
+            }
+            _ => glob_re.push(ch),
+        }
+    }
+    glob_re.push('$');
+    regex_cache::is_match(&glob_re, url)
 }
 
 #[cfg(test)]

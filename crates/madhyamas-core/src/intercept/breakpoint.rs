@@ -204,7 +204,7 @@ impl BreakpointManager {
     /// see [`crate::intercept::device_scope_applies`].
     pub fn check_response(
         &self,
-        _request: &RequestData,
+        request: &RequestData,
         response: &ResponseData,
         device_id: Option<&str>,
     ) -> Option<BreakpointRule> {
@@ -217,14 +217,7 @@ impl BreakpointManager {
                         || r.direction == InterceptDirection::Both)
             })
             .filter(|r| super::device_scope_applies(r.device_id.as_deref(), device_id))
-            .find(|r| {
-                r.condition.matches_response(
-                    response.status_code,
-                    &response.headers,
-                    response.body.as_deref(),
-                    response.content_type.as_deref(),
-                )
-            })
+            .find(|r| r.condition.matches_response_with_request(request, response))
             .cloned()
     }
 
