@@ -1166,7 +1166,8 @@ impl TrafficStore {
             qb.push(" AND (r.url LIKE ")
                 .push_bind(search_pattern.clone())
                 .push(" OR r.path LIKE ")
-                .push_bind(search_pattern);
+                .push_bind(search_pattern)
+                .push(")");
         }
 
         if let Some(ref file_type) = filter.file_type {

@@ -174,12 +174,25 @@ pub struct InstanceSummary {
 pub async fn get_cluster_metrics(
     State(_state): State<Arc<AppState>>,
     Extension(redis): Extension<Option<Arc<crate::RedisState>>>,
-) -> Result<Json<ClusterMetricsResponse>, StatusCode> {
-    let rs = redis.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let instances = rs
-        .list_instances_with_metrics()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+) -> Result<Json<ClusterMetricsResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let rs = redis.ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "cluster_disabled",
+                "message": "Multi-instance cluster mode is not configured. Start the server with --redis-url to enable it."
+            })),
+        )
+    })?;
+    let instances = rs.list_instances_with_metrics().await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "internal_error",
+                "message": "Failed to fetch cluster metrics from Redis"
+            })),
+        )
+    })?;
     let summaries: Vec<InstanceSummary> = instances
         .iter()
         .map(|info| {
@@ -235,12 +248,25 @@ pub struct InstanceStatus {
 pub async fn get_instances(
     State(_state): State<Arc<AppState>>,
     Extension(redis): Extension<Option<Arc<crate::RedisState>>>,
-) -> Result<Json<InstancesResponse>, StatusCode> {
-    let rs = redis.ok_or(StatusCode::SERVICE_UNAVAILABLE)?;
-    let instances = rs
-        .list_instances()
-        .await
-        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+) -> Result<Json<InstancesResponse>, (StatusCode, Json<serde_json::Value>)> {
+    let rs = redis.ok_or_else(|| {
+        (
+            StatusCode::SERVICE_UNAVAILABLE,
+            Json(serde_json::json!({
+                "error": "cluster_disabled",
+                "message": "Multi-instance cluster mode is not configured. Start the server with --redis-url to enable it."
+            })),
+        )
+    })?;
+    let instances = rs.list_instances().await.map_err(|_| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({
+                "error": "internal_error",
+                "message": "Failed to list instances from Redis"
+            })),
+        )
+    })?;
     let statuses = instances
         .iter()
         .map(|info| InstanceStatus {

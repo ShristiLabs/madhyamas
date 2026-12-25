@@ -783,9 +783,13 @@ pub async fn install_plugin(
                         .into_response();
                 }
             };
-            // Resolve registry id to a URL + checksum.
-            let mut registry = state.plugin_registry.lock().await;
-            match registry.get(&id).await {
+            // Resolve registry id to a URL + checksum without holding the lock across I/O.
+            let _ = ensure_registry_fresh(&state, false).await;
+            let registry_entry = {
+                let mut registry = state.plugin_registry.lock().await;
+                registry.get(&id).await
+            };
+            match registry_entry {
                 Ok(Some(entry)) if !entry.download_url.is_empty() => {
                     madhyamas_core::plugin::InstallSource::Url {
                         url: entry.download_url.clone(),
@@ -924,8 +928,55 @@ pub async fn get_plugin_logs(
     Json(logs).into_response()
 }
 
+/// Refresh the plugin registry without holding the mutex across network I/O.
+///
+/// Concurrent read-only endpoints (e.g. `GET /api/plugins/registry/config`)
+/// stay responsive even when GitHub is slow or unreachable.
+async fn ensure_registry_fresh(state: &AppState, force: bool) -> madhyamas_core::Result<()> {
+    let catalog_url = {
+        let registry = state.plugin_registry.lock().await;
+        if !force && registry.cache_valid() {
+            return Ok(());
+        }
+        registry.catalog_url().to_string()
+    };
+
+    let (remote_entries, fetch_err) = if !catalog_url.is_empty() {
+        match madhyamas_core::plugin::PluginRegistry::fetch_remote_entries(&catalog_url).await {
+            Ok(entries) => (entries, None),
+            Err(e) => {
+                tracing::warn!(
+                    "Remote registry fetch failed (using local entries only): {}",
+                    e
+                );
+                (Vec::new(), Some(e))
+            }
+        }
+    } else {
+        (Vec::new(), None)
+    };
+
+    let mut registry = state.plugin_registry.lock().await;
+    if registry.catalog_url() == catalog_url {
+        registry.apply_refresh(remote_entries)?;
+    }
+    if force {
+        if let Some(e) = fetch_err {
+            return Err(e);
+        }
+    }
+    Ok(())
+}
+
 /// List all registry entries (refreshes cache if stale).
 pub async fn list_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+    if let Err(e) = ensure_registry_fresh(&state, false).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
     let mut registry = state.plugin_registry.lock().await;
     match registry.list().await {
         Ok(entries) => Json(entries).into_response(),
@@ -943,6 +994,13 @@ pub async fn search_registry(
     Query(params): Query<HashMap<String, String>>,
 ) -> impl IntoResponse {
     let query = params.get("q").cloned().unwrap_or_default();
+    if let Err(e) = ensure_registry_fresh(&state, false).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
     let mut registry = state.plugin_registry.lock().await;
     match registry.search(&query).await {
         Ok(results) => Json(results).into_response(),
@@ -959,6 +1017,13 @@ pub async fn get_registry_entry(
     State(state): State<Arc<AppState>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Err(e) = ensure_registry_fresh(&state, false).await {
+        return (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+            .into_response();
+    }
     let mut registry = state.plugin_registry.lock().await;
     match registry.get(&id).await {
         Ok(Some(entry)) => Json(entry).into_response(),
@@ -999,10 +1064,14 @@ pub async fn set_registry_config(
             .into_response();
     };
 
-    let mut registry = state.plugin_registry.lock().await;
-    registry.set_repo(repo.to_string());
-    // Force a refresh with the new repo.
-    if let Err(e) = registry.refresh().await {
+    {
+        let mut registry = state.plugin_registry.lock().await;
+        registry.set_repo(repo.to_string());
+    }
+    // Force a refresh with the new repo outside the lock.
+    let refresh_result = ensure_registry_fresh(&state, true).await;
+    let registry = state.plugin_registry.lock().await;
+    if let Err(e) = refresh_result {
         return (
             StatusCode::INTERNAL_SERVER_ERROR,
             Json(serde_json::json!({
@@ -1026,8 +1095,9 @@ pub async fn set_registry_config(
 
 /// Force-refresh the registry cache.
 pub async fn refresh_registry(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    let mut registry = state.plugin_registry.lock().await;
-    match registry.refresh().await {
+    let result = ensure_registry_fresh(&state, true).await;
+    let registry = state.plugin_registry.lock().await;
+    match result {
         Ok(()) => (
             StatusCode::OK,
             Json(serde_json::json!({

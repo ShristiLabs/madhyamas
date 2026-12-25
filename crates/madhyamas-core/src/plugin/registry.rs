@@ -205,7 +205,7 @@ impl PluginRegistry {
     }
 
     /// Check if cache is valid
-    fn cache_valid(&self) -> bool {
+    pub fn cache_valid(&self) -> bool {
         if let Some(updated) = self.cache_updated {
             let now = chrono::Utc::now();
             let elapsed = (now - updated).num_seconds() as u64;
@@ -215,43 +215,12 @@ impl PluginRegistry {
         }
     }
 
-    /// Refresh the registry cache.
-    ///
-    /// This clears the cache and re-populates it from two sources:
-    ///
-    /// 1. **Local plugin directories** — every directory in `local_dirs`
-    ///    is scanned for plugin manifests. These represent already-installed
-    ///    plugins and appear with `source: "local"` and empty `download_url`.
-    /// 2. **Remote GitHub catalog** (when `catalog_url` is set and reachable)
-    ///    — fetches `registry.json` from the GitHub repo and merges entries
-    ///    into the cache. Network errors are logged and do not prevent the
-    ///    refresh from completing with local entries.
-    pub async fn refresh(&mut self) -> crate::Result<()> {
-        self.cache.clear();
-
-        // 1. Locally discovered (installed) plugin manifests.
-        self.scan_local_dirs()?;
-
-        // 2. Remote GitHub catalog (best-effort).
-        if !self.catalog_url.is_empty() {
-            if let Err(e) = self.fetch_remote_catalog(&self.catalog_url.clone()).await {
-                warn!(
-                    "Remote registry fetch failed (using local entries only): {}",
-                    e
-                );
-            }
-        }
-
-        self.cache_updated = Some(chrono::Utc::now());
-        Ok(())
-    }
-
-    /// Fetch the remote catalog JSON and merge entries into the cache.
-    ///
-    /// The catalog is a JSON file at the GitHub repo root (`registry.json`)
-    /// served via `raw.githubusercontent.com`.
-    async fn fetch_remote_catalog(&mut self, url: &str) -> crate::Result<()> {
+    /// Fetch the remote catalog JSON without holding a `&mut self` borrow.
+    /// Callers can invoke this outside a mutex and merge via
+    /// [`Self::apply_refresh`].
+    pub async fn fetch_remote_entries(url: &str) -> crate::Result<Vec<RegistryEntry>> {
         let client = reqwest::Client::builder()
+            .connect_timeout(std::time::Duration::from_secs(5))
             .timeout(std::time::Duration::from_secs(15))
             .user_agent(concat!("madhyamas/", env!("CARGO_PKG_VERSION")))
             .build()
@@ -286,7 +255,21 @@ impl PluginRegistry {
             catalog.version
         );
 
-        for entry in catalog.plugins {
+        Ok(catalog.plugins)
+    }
+
+    /// Replace the in-memory cache with locally discovered manifests merged
+    /// with previously fetched remote entries.
+    pub fn apply_refresh(&mut self, remote_entries: Vec<RegistryEntry>) -> crate::Result<()> {
+        self.cache.clear();
+        self.scan_local_dirs()?;
+        self.merge_remote_entries(remote_entries);
+        self.cache_updated = Some(chrono::Utc::now());
+        Ok(())
+    }
+
+    fn merge_remote_entries(&mut self, entries: Vec<RegistryEntry>) {
+        for entry in entries {
             // If a local entry with the same id already exists (installed
             // plugin), merge the download_url + checksum from the remote
             // entry so the plugin can be reinstalled from the registry.
@@ -302,8 +285,36 @@ impl PluginRegistry {
                 self.cache.insert(entry.manifest.id.clone(), entry);
             }
         }
+    }
 
-        Ok(())
+    /// Refresh the registry cache.
+    ///
+    /// This clears the cache and re-populates it from two sources:
+    ///
+    /// 1. **Local plugin directories** — every directory in `local_dirs`
+    ///    is scanned for plugin manifests. These represent already-installed
+    ///    plugins and appear with `source: "local"` and empty `download_url`.
+    /// 2. **Remote GitHub catalog** (when `catalog_url` is set and reachable)
+    ///    — fetches `registry.json` from the GitHub repo and merges entries
+    ///    into the cache. Network errors are logged and do not prevent the
+    ///    refresh from completing with local entries.
+    pub async fn refresh(&mut self) -> crate::Result<()> {
+        let remote_entries = if !self.catalog_url.is_empty() {
+            match Self::fetch_remote_entries(&self.catalog_url).await {
+                Ok(entries) => entries,
+                Err(e) => {
+                    warn!(
+                        "Remote registry fetch failed (using local entries only): {}",
+                        e
+                    );
+                    Vec::new()
+                }
+            }
+        } else {
+            Vec::new()
+        };
+
+        self.apply_refresh(remote_entries)
     }
 
     /// Scan all local plugin directories and add discovered manifests to the

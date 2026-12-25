@@ -1057,7 +1057,8 @@ impl TrafficStoreBackend for PostgresTrafficStore {
             qb.push(" AND (r.url ILIKE ")
                 .push_bind(search_pattern.clone())
                 .push(" OR r.path ILIKE ")
-                .push_bind(search_pattern);
+                .push_bind(search_pattern)
+                .push(")");
         }
 
         if let Some(ref file_type) = filter.file_type {

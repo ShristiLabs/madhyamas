@@ -126,7 +126,7 @@ impl SqliteScriptStore {
     /// Add a column to a table if it does not already exist.
     async fn ensure_column(pool: &SqlitePool, table: &str, column: &str, def: &str) -> Result<()> {
         let rows: Vec<(String,)> =
-            sqlx::query_as::<_, (String,)>(format!("PRAGMA table_info({table})").as_str())
+            sqlx::query_as(&format!("SELECT name FROM pragma_table_info('{table}')"))
                 .fetch_all(pool)
                 .await?;
         let exists = rows.iter().any(|(name,)| name == column);

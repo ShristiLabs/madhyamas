@@ -210,6 +210,7 @@ const MOCK_RULES_ADDED_COLUMNS: &[(&str, &str)] = &[
     ("description", "TEXT NOT NULL DEFAULT ''"),
     ("tags", "TEXT NOT NULL DEFAULT '[]'"),
     ("collection_id", "TEXT NOT NULL DEFAULT ''"),
+    ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
     ("device_id", "TEXT"),
 ];
 
@@ -231,6 +232,13 @@ async fn migrate_mock_rules(pool: &SqlitePool) -> Result<()> {
         .fetch_all(pool)
         .await?;
     let existing: Vec<&str> = rows.iter().map(|(name,)| name.as_str()).collect();
+    // Legacy schema stored mock responses in `response` instead of `response_config`.
+    if existing.contains(&"response") && !existing.contains(&"response_config") {
+        sqlx::query("ALTER TABLE mock_rules RENAME COLUMN response TO response_config")
+            .execute(pool)
+            .await?;
+    }
+    let mut added_updated_at = false;
     for (column, definition) in MOCK_RULES_ADDED_COLUMNS {
         if !existing.contains(column) {
             sqlx::query(&format!(
@@ -238,7 +246,15 @@ async fn migrate_mock_rules(pool: &SqlitePool) -> Result<()> {
             ))
             .execute(pool)
             .await?;
+            if *column == "updated_at" {
+                added_updated_at = true;
+            }
         }
+    }
+    if added_updated_at {
+        sqlx::query("UPDATE mock_rules SET updated_at = created_at WHERE updated_at = 0")
+            .execute(pool)
+            .await?;
     }
     Ok(())
 }

@@ -356,10 +356,40 @@ pub async fn auth_middleware(
         return next.run(request).await;
     }
 
-    // When strict auth is not required, let requests through. This allows
-    // bootstrap (e.g. creating the first admin user) before any credentials
-    // exist.
+    // When strict auth is not required (Option A: local single-user mode),
+    // inject a default admin identity so handlers expecting `AuthUser`
+    // (`/api/auth/me`, `/api/devices`, `/api/auth/api-keys`, ...) and RBAC
+    // middleware (`/api/users`, `DELETE /api/audit/clear`) work cleanly
+    // instead of returning 500 or 401.
     if !state.require_auth() {
+        let local_user_id = match store.get_user_by_username("admin").await {
+            Ok(Some(user)) => user.id,
+            _ => match store.list_users().await {
+                Ok(users) => users
+                    .iter()
+                    .find(|u| u.role == UserRole::Admin)
+                    .or_else(|| users.first())
+                    .map(|u| u.id.clone())
+                    .unwrap_or_else(|| "local-admin".to_string()),
+                Err(_) => "local-admin".to_string(),
+            },
+        };
+        request
+            .extensions_mut()
+            .insert(madhyamas_api::auth::RuleActor {
+                user_id: Some(local_user_id.clone()),
+                key_id: None,
+                device_id: None,
+            });
+        request.extensions_mut().insert(AuthUser {
+            claims: None,
+            scopes: None,
+            user_id: local_user_id,
+            role: UserRole::Admin.as_label().to_string(),
+            key_id: None,
+            session_id: None,
+            device_id: None,
+        });
         return next.run(request).await;
     }
 
