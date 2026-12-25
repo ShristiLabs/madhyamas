@@ -29,6 +29,7 @@ use crate::performance::{MemoryManager, MemoryPressure, MetricsCollector};
 #[cfg(feature = "plugins")]
 use crate::plugin::{PluginContext, PluginHook, PluginManager};
 use crate::proxy::attribution::AttributionContext;
+use crate::proxy::timed_client::{ConnectionTimingSnapshot, TimedHttpClient};
 #[cfg(feature = "scripting")]
 use crate::scripting::{ScriptContext, ScriptHook, ScriptRuntime};
 use crate::storage::TrafficStoreBackend;
@@ -56,14 +57,84 @@ pub enum RequestOutcome {
     Aborted,
 }
 
+enum UpstreamResponse {
+    Hyper(hyper::Response<hyper::body::Incoming>),
+    Reqwest(reqwest::Response),
+}
+
+impl UpstreamResponse {
+    fn status(&self) -> http::StatusCode {
+        match self {
+            Self::Hyper(r) => r.status(),
+            Self::Reqwest(r) => r.status(),
+        }
+    }
+
+    fn headers(&self) -> &http::HeaderMap {
+        match self {
+            Self::Hyper(r) => r.headers(),
+            Self::Reqwest(r) => r.headers(),
+        }
+    }
+
+    async fn next_chunk(&mut self) -> crate::Result<Option<bytes::Bytes>> {
+        match self {
+            Self::Hyper(r) => {
+                use http_body_util::BodyExt;
+                loop {
+                    match r.frame().await {
+                        Some(Ok(frame)) => {
+                            if let Ok(data) = frame.into_data() {
+                                return Ok(Some(data));
+                            }
+                            // Skip trailer frames and continue reading body data.
+                        }
+                        Some(Err(e)) => {
+                            return Err(Error::Proxy(format!(
+                                "Failed to read upstream stream chunk: {e}"
+                            )));
+                        }
+                        None => return Ok(None),
+                    }
+                }
+            }
+            Self::Reqwest(r) => r
+                .chunk()
+                .await
+                .map_err(|e| Error::Proxy(format!("Failed to read upstream stream chunk: {e}"))),
+        }
+    }
+
+    async fn collect_bytes(self) -> crate::Result<bytes::Bytes> {
+        match self {
+            Self::Hyper(r) => {
+                use http_body_util::BodyExt;
+                r.into_body()
+                    .collect()
+                    .await
+                    .map(|c| c.to_bytes())
+                    .map_err(|e| Error::Proxy(format!("Failed to read response body: {e}")))
+            }
+            Self::Reqwest(r) => r
+                .bytes()
+                .await
+                .map_err(|e| Error::Proxy(format!("Failed to read response body: {e}"))),
+        }
+    }
+}
+
 /// Shared request/response processing pipeline.
 ///
 /// Borrows the relevant managers and stores from the proxy engine for the
 /// duration of processing one or more requests on a connection.
 pub struct Pipeline<'a> {
     config: ProxyConfig,
-    /// Shared, pooled HTTP client for upstream forwarding.
+    /// Shared, pooled HTTP client for upstream forwarding (used when upstream
+    /// proxy chaining is enabled or no timed client is attached).
     http_client: reqwest::Client,
+    /// Optional instrumented HTTP/1.1 + HTTP/2 client capturing real DNS, TCP,
+    /// TLS, request-send, and TTFB timings for direct upstream connections.
+    timed_client: Option<Arc<TimedHttpClient>>,
     traffic_store: &'a (dyn TrafficStoreBackend + Send + Sync),
     traffic_tx: &'a broadcast::Sender<TrafficEntry>,
     mock_manager: Option<&'a Arc<MockManager>>,
@@ -114,6 +185,7 @@ impl<'a> Pipeline<'a> {
         Self {
             config,
             http_client,
+            timed_client: None,
             traffic_store,
             traffic_tx,
             mock_manager,
@@ -142,6 +214,13 @@ impl<'a> Pipeline<'a> {
     /// later credential-onboarding issues).
     pub fn with_attribution(mut self, attribution: AttributionContext) -> Self {
         self.attribution = attribution;
+        self
+    }
+
+    /// Attach an instrumented direct upstream client for real DNS/TCP/TLS
+    /// phase timing measurements.
+    pub fn with_timed_client(mut self, timed_client: Option<Arc<TimedHttpClient>>) -> Self {
+        self.timed_client = timed_client;
         self
     }
 
@@ -200,11 +279,7 @@ impl<'a> Pipeline<'a> {
         }
 
         // Also check the URL directly
-        if request.url.contains(&format!(":{}/api/", api_port)) {
-            return true;
-        }
-
-        false
+        request.url.contains(&format!(":{}/api/", api_port))
     }
 
     /// Return all attached intercept handlers sorted by priority (ascending).
@@ -359,6 +434,7 @@ impl<'a> Pipeline<'a> {
     {
         // Stable per-request id, generated before any branch so every
         // debug-log event (including block-list short-circuits) correlates.
+        let prep_start = std::time::Instant::now();
         let request_id = uuid::Uuid::new_v4().to_string();
         tracing::Span::current().record("request_id", &request_id);
         let corr = crate::debug_log::LogCorrelation {
@@ -506,6 +582,7 @@ impl<'a> Pipeline<'a> {
                             .or_else(|| ext_resp.headers.get("Content-Type").cloned()),
                         duration_ms: 0,
                         http_version: request_data.http_version.clone(),
+                        timing: None,
                     };
                     if let Some(metrics) = self.metrics_collector {
                         metrics.record_mock_hit();
@@ -619,6 +696,7 @@ impl<'a> Pipeline<'a> {
                             content_type: Some("application/json".to_string()),
                             duration_ms: 0,
                             http_version: request_data.http_version.clone(),
+                            timing: None,
                         };
 
                         return self
@@ -636,6 +714,10 @@ impl<'a> Pipeline<'a> {
             }
         }
 
+        // Request-side pipeline preparation (block list, rewrites, request
+        // scripts/plugins, mock and breakpoint checks).
+        let prep_ms = prep_start.elapsed().as_millis() as u64;
+
         // Skip storing Madhyamas's own API requests to prevent feedback loops
         let should_capture = !self.should_exclude_from_capture(request_data);
 
@@ -652,19 +734,24 @@ impl<'a> Pipeline<'a> {
         }
 
         // Apply throttle latency if enabled
-        if let Some(throttle_manager) = self.throttle_manager {
+        let throttle_ms = if let Some(throttle_manager) = self.throttle_manager {
+            let throttle_start = std::time::Instant::now();
             throttle_manager
                 .apply_latency(self.attribution.device_id.as_deref())
                 .await;
-        }
+            throttle_start.elapsed().as_millis() as u64
+        } else {
+            0
+        };
 
         // Forward to upstream server (streaming SSE/NDJSON responses through
         // live instead of buffering the entire body until timeout).
         let start = std::time::Instant::now();
 
-        let upstream_resp = match self.send_upstream_request(request_data).await {
+        let (upstream_resp, conn_timing) = match self.send_upstream_request(request_data).await {
             Ok(r) => r,
             Err(e) => {
+                let waiting_ms = start.elapsed().as_millis() as u64;
                 warn!("Failed to forward request to {}: {}", request_data.url, e);
                 if let Some(metrics) = self.metrics_collector {
                     metrics.record_error();
@@ -690,8 +777,22 @@ impl<'a> Pipeline<'a> {
                     headers: std::collections::HashMap::new(),
                     body: Some(error_detail.into_bytes()),
                     content_type: Some("text/plain".to_string()),
-                    duration_ms: start.elapsed().as_millis() as u64,
+                    duration_ms: waiting_ms,
                     http_version: request_data.http_version.clone(),
+                    timing: Some(Box::new(crate::traffic::ResponseTiming {
+                        prep_ms,
+                        throttle_ms,
+                        dns_ms: None,
+                        tcp_ms: None,
+                        tls_ms: None,
+                        request_sent_ms: None,
+                        waiting_ms,
+                        download_ms: 0,
+                        processing_ms: 0,
+                        conn_reused: false,
+                        stream_duration_ms: None,
+                        streaming: false,
+                    })),
                 };
                 if should_capture {
                     self.traffic_store
@@ -716,10 +817,12 @@ impl<'a> Pipeline<'a> {
                 return Ok(RequestOutcome::Forwarded);
             }
         };
+        let waiting_ms = conn_timing.waiting_ms;
+        let ttfb_total_ms = start.elapsed().as_millis() as u64;
 
         let resp_content_type = upstream_resp
             .headers()
-            .get(reqwest::header::CONTENT_TYPE)
+            .get(http::header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok());
 
         if Self::is_streaming_content_type(resp_content_type) {
@@ -730,6 +833,10 @@ impl<'a> Pipeline<'a> {
                     &entry.id,
                     should_capture,
                     start,
+                    prep_ms,
+                    throttle_ms,
+                    ttfb_total_ms,
+                    conn_timing,
                     client_stream,
                     &corr,
                 )
@@ -740,9 +847,10 @@ impl<'a> Pipeline<'a> {
             .read_upstream_response(upstream_resp, request_data.http_version.clone())
             .await
         {
-            Ok(mut response) => {
+            Ok((mut response, download_ms)) => {
                 let duration_ms = start.elapsed().as_millis() as u64;
                 response.duration_ms = duration_ms;
+                let processing_start = std::time::Instant::now();
 
                 // Apply rewrite rules to response
                 if let Some(rewrite_manager) = self.rewrite_manager {
@@ -864,6 +972,22 @@ impl<'a> Pipeline<'a> {
                     }
                 }
 
+                let processing_ms = processing_start.elapsed().as_millis() as u64;
+                response.timing = Some(Box::new(crate::traffic::ResponseTiming {
+                    prep_ms,
+                    throttle_ms,
+                    dns_ms: conn_timing.dns_ms,
+                    tcp_ms: conn_timing.tcp_ms,
+                    tls_ms: conn_timing.tls_ms,
+                    request_sent_ms: Some(conn_timing.request_sent_ms),
+                    waiting_ms,
+                    download_ms,
+                    processing_ms,
+                    conn_reused: conn_timing.conn_reused,
+                    stream_duration_ms: None,
+                    streaming: false,
+                }));
+
                 // Store the response (if not excluded)
                 if should_capture {
                     self.traffic_store
@@ -940,14 +1064,29 @@ impl<'a> Pipeline<'a> {
                         .collect::<Vec<_>>()
                         .join("\n")
                 );
+                let total_ms = start.elapsed().as_millis() as u64;
                 let error_response = ResponseData {
                     status_code: 502,
                     status_message: Some("Bad Gateway".to_string()),
                     headers: std::collections::HashMap::new(),
                     body: Some(error_detail.into_bytes()),
                     content_type: Some("text/plain".to_string()),
-                    duration_ms: start.elapsed().as_millis() as u64,
+                    duration_ms: total_ms,
                     http_version: request_data.http_version.clone(),
+                    timing: Some(Box::new(crate::traffic::ResponseTiming {
+                        prep_ms,
+                        throttle_ms,
+                        dns_ms: conn_timing.dns_ms,
+                        tcp_ms: conn_timing.tcp_ms,
+                        tls_ms: conn_timing.tls_ms,
+                        request_sent_ms: Some(conn_timing.request_sent_ms),
+                        waiting_ms,
+                        download_ms: total_ms.saturating_sub(ttfb_total_ms),
+                        processing_ms: 0,
+                        conn_reused: conn_timing.conn_reused,
+                        stream_duration_ms: None,
+                        streaming: false,
+                    })),
                 };
                 if should_capture {
                     self.traffic_store
@@ -1245,11 +1384,15 @@ impl<'a> Pipeline<'a> {
     #[allow(clippy::too_many_arguments)]
     async fn stream_upstream_response<W: AsyncWriteExt + Unpin>(
         &self,
-        mut response: reqwest::Response,
+        mut response: UpstreamResponse,
         request_data: &RequestData,
         entry_id: &str,
         should_capture: bool,
         start: std::time::Instant,
+        prep_ms: u64,
+        throttle_ms: u64,
+        ttfb_ms: u64,
+        conn_timing: ConnectionTimingSnapshot,
         client_stream: &mut W,
         corr: &crate::debug_log::LogCorrelation<'_>,
     ) -> crate::Result<RequestOutcome> {
@@ -1257,7 +1400,6 @@ impl<'a> Pipeline<'a> {
         let status_reason = response.status().canonical_reason().unwrap_or("OK");
         let response_headers = Self::extract_response_headers(response.headers());
         let content_type = response_headers.get("content-type").cloned();
-        let ttfb_ms = start.elapsed().as_millis() as u64;
 
         // Write headers immediately with chunked transfer encoding so the
         // client receives the stream without buffering.
@@ -1288,6 +1430,20 @@ impl<'a> Pipeline<'a> {
                 content_type: content_type.clone(),
                 duration_ms: ttfb_ms,
                 http_version: request_data.http_version.clone(),
+                timing: Some(Box::new(crate::traffic::ResponseTiming {
+                    prep_ms,
+                    throttle_ms,
+                    dns_ms: conn_timing.dns_ms,
+                    tcp_ms: conn_timing.tcp_ms,
+                    tls_ms: conn_timing.tls_ms,
+                    request_sent_ms: Some(conn_timing.request_sent_ms),
+                    waiting_ms: conn_timing.waiting_ms,
+                    download_ms: 0,
+                    processing_ms: 0,
+                    conn_reused: conn_timing.conn_reused,
+                    stream_duration_ms: None,
+                    streaming: true,
+                })),
             };
             let _ = self
                 .traffic_store
@@ -1305,7 +1461,7 @@ impl<'a> Pipeline<'a> {
         let mut truncated = false;
 
         loop {
-            match response.chunk().await {
+            match response.next_chunk().await {
                 Ok(Some(chunk)) => {
                     if chunk.is_empty() {
                         continue;
@@ -1366,6 +1522,20 @@ impl<'a> Pipeline<'a> {
             content_type,
             duration_ms: ttfb_ms,
             http_version: request_data.http_version.clone(),
+            timing: Some(Box::new(crate::traffic::ResponseTiming {
+                prep_ms,
+                throttle_ms,
+                dns_ms: conn_timing.dns_ms,
+                tcp_ms: conn_timing.tcp_ms,
+                tls_ms: conn_timing.tls_ms,
+                request_sent_ms: Some(conn_timing.request_sent_ms),
+                waiting_ms: conn_timing.waiting_ms,
+                download_ms: 0,
+                processing_ms: 0,
+                conn_reused: conn_timing.conn_reused,
+                stream_duration_ms: Some(total_ms),
+                streaming: true,
+            })),
         };
         if should_capture {
             let _ = self
@@ -1417,22 +1587,17 @@ impl<'a> Pipeline<'a> {
     }
 
     /// Send an upstream request and wait for the response headers (120s timeout).
+    ///
+    /// Uses [`TimedHttpClient`] when available (direct upstream connections) to
+    /// capture real DNS, TCP, TLS, request-send, and TTFB timings. Falls back to
+    /// `reqwest::Client` when upstream proxy chaining is enabled.
     async fn send_upstream_request(
         &self,
         request_data: &RequestData,
-    ) -> crate::Result<reqwest::Response> {
-        let client = &self.http_client;
-
-        // Build the reqwest request from RequestData
-        let method = reqwest::Method::from_bytes(request_data.method.to_string().as_bytes())
-            .map_err(|e| Error::Proxy(format!("Invalid HTTP method: {}", e)))?;
-
-        let mut req_builder = client.request(method, &request_data.url);
-
-        for (key, value) in &request_data.headers {
-            let key_lower = key.to_lowercase();
-            if !matches!(
-                key_lower.as_str(),
+    ) -> crate::Result<(UpstreamResponse, ConnectionTimingSnapshot)> {
+        let is_hop_by_hop_or_host = |key: &str| {
+            matches!(
+                key.to_ascii_lowercase().as_str(),
                 "connection"
                     | "keep-alive"
                     | "transfer-encoding"
@@ -1443,12 +1608,60 @@ impl<'a> Pipeline<'a> {
                     | "proxy-authorization"
                     | "te"
                     | "trailers"
-                    | "host" // reqwest sets :authority from URL
-            ) {
-                if let Ok(name) = reqwest::header::HeaderName::from_bytes(key.as_bytes()) {
-                    if let Ok(val) = reqwest::header::HeaderValue::from_str(value) {
-                        req_builder = req_builder.header(name, val);
+                    | "host" // client sets Host / :authority from URI
+            )
+        };
+
+        if let Some(ref timed_client) = self.timed_client {
+            let method = http::Method::from_bytes(request_data.method.to_string().as_bytes())
+                .map_err(|e| Error::Proxy(format!("Invalid HTTP method: {}", e)))?;
+            let uri: http::Uri = request_data.url.parse().map_err(|e| {
+                Error::Proxy(format!(
+                    "Invalid upstream URL '{}': {}",
+                    request_data.url, e
+                ))
+            })?;
+
+            let mut builder = http::Request::builder().method(method).uri(uri);
+            for (key, value) in &request_data.headers {
+                if !is_hop_by_hop_or_host(key) {
+                    if let (Ok(name), Ok(val)) = (
+                        http::header::HeaderName::from_bytes(key.as_bytes()),
+                        http::header::HeaderValue::from_str(value),
+                    ) {
+                        builder = builder.header(name, val);
                     }
+                }
+            }
+
+            let body_bytes = request_data
+                .body
+                .as_ref()
+                .map(|b| bytes::Bytes::copy_from_slice(b))
+                .unwrap_or_default();
+            let req = builder
+                .body(body_bytes)
+                .map_err(|e| Error::Proxy(format!("Failed to build upstream request: {}", e)))?;
+
+            let (resp, timing) = timed_client.send(req).await.inspect_err(|e| {
+                tracing::error!("Upstream request to {} failed: {}", request_data.url, e);
+            })?;
+            return Ok((UpstreamResponse::Hyper(resp), timing));
+        }
+
+        // Fallback path (upstream proxy chaining or uninstrumented tests).
+        let client = &self.http_client;
+        let method = reqwest::Method::from_bytes(request_data.method.to_string().as_bytes())
+            .map_err(|e| Error::Proxy(format!("Invalid HTTP method: {}", e)))?;
+        let mut req_builder = client.request(method, &request_data.url);
+
+        for (key, value) in &request_data.headers {
+            if !is_hop_by_hop_or_host(key) {
+                if let (Ok(name), Ok(val)) = (
+                    reqwest::header::HeaderName::from_bytes(key.as_bytes()),
+                    reqwest::header::HeaderValue::from_str(value),
+                ) {
+                    req_builder = req_builder.header(name, val);
                 }
             }
         }
@@ -1457,8 +1670,20 @@ impl<'a> Pipeline<'a> {
             req_builder = req_builder.body(body.clone());
         }
 
+        let send_start = std::time::Instant::now();
         match tokio::time::timeout(std::time::Duration::from_secs(120), req_builder.send()).await {
-            Ok(Ok(r)) => Ok(r),
+            Ok(Ok(r)) => {
+                let waiting_ms = send_start.elapsed().as_millis() as u64;
+                let timing = ConnectionTimingSnapshot {
+                    dns_ms: None,
+                    tcp_ms: None,
+                    tls_ms: None,
+                    conn_reused: false,
+                    request_sent_ms: 0,
+                    waiting_ms,
+                };
+                Ok((UpstreamResponse::Reqwest(r), timing))
+            }
             Ok(Err(e)) => {
                 tracing::error!("Upstream request to {} failed: {:?}", request_data.url, e);
                 Err(Error::Proxy(format!("Upstream request failed: {}", e)))
@@ -1474,26 +1699,32 @@ impl<'a> Pipeline<'a> {
     }
 
     /// Buffer a non-streaming upstream response body with a 120s timeout.
+    /// Returns the buffered response and the body download duration in ms.
     async fn read_upstream_response(
         &self,
-        response: reqwest::Response,
+        response: UpstreamResponse,
         http_version: Option<String>,
-    ) -> crate::Result<ResponseData> {
+    ) -> crate::Result<(ResponseData, u64)> {
         let status_code = response.status().as_u16();
         let response_headers = Self::extract_response_headers(response.headers());
         let content_type = response_headers.get("content-type").cloned();
 
-        let body_bytes =
-            match tokio::time::timeout(std::time::Duration::from_secs(120), response.bytes()).await
-            {
-                Ok(Ok(b)) => b,
-                Ok(Err(e)) => {
-                    return Err(Error::Proxy(format!("Failed to read response body: {}", e)));
-                }
-                Err(_) => {
-                    return Err(Error::Proxy("Timed out reading response body".into()));
-                }
-            };
+        let download_start = std::time::Instant::now();
+        let body_bytes = match tokio::time::timeout(
+            std::time::Duration::from_secs(120),
+            response.collect_bytes(),
+        )
+        .await
+        {
+            Ok(Ok(b)) => b,
+            Ok(Err(e)) => {
+                return Err(e);
+            }
+            Err(_) => {
+                return Err(Error::Proxy("Timed out reading response body".into()));
+            }
+        };
+        let download_ms = download_start.elapsed().as_millis() as u64;
 
         let body = if body_bytes.is_empty() {
             None
@@ -1501,26 +1732,32 @@ impl<'a> Pipeline<'a> {
             Some(body_bytes.to_vec())
         };
 
-        Ok(ResponseData {
-            status_code,
-            status_message: None,
-            headers: response_headers,
-            body,
-            content_type,
-            duration_ms: 0, // Set by caller
-            // The response is delivered to the client over the same protocol
-            // the request arrived on, so mirror the downstream HTTP version.
-            http_version,
-        })
+        Ok((
+            ResponseData {
+                status_code,
+                status_message: None,
+                headers: response_headers,
+                body,
+                content_type,
+                duration_ms: 0, // Set by caller
+                // The response is delivered to the client over the same protocol
+                // the request arrived on, so mirror the downstream HTTP version.
+                http_version,
+                timing: None, // Set by caller
+            },
+            download_ms,
+        ))
     }
 
     pub async fn fetch_upstream_response(
         &self,
         request_data: &RequestData,
     ) -> crate::Result<ResponseData> {
-        let response = self.send_upstream_request(request_data).await?;
-        self.read_upstream_response(response, request_data.http_version.clone())
-            .await
+        let (response, _) = self.send_upstream_request(request_data).await?;
+        let (resp, _) = self
+            .read_upstream_response(response, request_data.http_version.clone())
+            .await?;
+        Ok(resp)
     }
 
     /// Write a [`ResponseData`] to the client stream as HTTP/1.1.
@@ -1568,6 +1805,7 @@ impl<'a> Pipeline<'a> {
             // Inherit the downstream protocol version from the request at the
             // call site (mocks are protocol-agnostic).
             http_version: None,
+            timing: None,
         }
     }
 
@@ -1736,6 +1974,7 @@ impl<'a> Pipeline<'a> {
             content_type,
             duration_ms: 0, // Will be set by caller
             http_version: Some("HTTP/1.1".to_string()),
+            timing: None,
         })
     }
 

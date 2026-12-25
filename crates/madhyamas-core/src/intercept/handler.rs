@@ -252,6 +252,7 @@ async fn build_mock_response(mock_response: &super::MockResponse) -> ResponseDat
         content_type: mock_response.headers.get("Content-Type").cloned(),
         duration_ms: mock_response.delay_ms.unwrap_or(0),
         http_version: None,
+        timing: None,
     }
 }
 
@@ -279,6 +280,7 @@ fn breakpoint_decision_to_action(decision: BreakpointDecision) -> InterceptActio
             content_type: Some("application/json".to_string()),
             duration_ms: 0,
             http_version: None,
+            timing: None,
         }),
     }
 }

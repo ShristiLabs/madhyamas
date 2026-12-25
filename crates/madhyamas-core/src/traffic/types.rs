@@ -119,6 +119,61 @@ impl Default for RequestData {
     }
 }
 
+/// Per-phase timing breakdown captured by the proxy pipeline (milliseconds).
+///
+/// Direct upstream requests use [`crate::proxy::timed_client::TimedHttpClient`]
+/// to measure real DNS lookup, TCP handshake, TLS handshake, request send,
+/// TTFB, and content download durations. When a pooled connection is reused,
+/// `conn_reused` is `true` and `dns_ms`/`tcp_ms`/`tls_ms` are `None`.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResponseTiming {
+    /// Queueing / stalled time inside the proxy before dispatching upstream
+    /// (block list, rewrites, request scripts/plugins, mock and breakpoint checks).
+    #[serde(default)]
+    pub prep_ms: u64,
+    /// Simulated latency added by the configured throttle profile.
+    #[serde(default)]
+    pub throttle_ms: u64,
+    /// DNS lookup time resolving the hostname into an IP address (`None` when
+    /// connection was reused or sent via an upstream proxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dns_ms: Option<u64>,
+    /// Initial connection (TCP handshake) time (`None` when connection was
+    /// reused or sent via an upstream proxy).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tcp_ms: Option<u64>,
+    /// SSL / TLS handshake time for HTTPS connections (`None` for plain HTTP,
+    /// reused connections, or upstream-proxy-chained requests).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tls_ms: Option<u64>,
+    /// Time taken transmitting the HTTP request headers and body to the server.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub request_sent_ms: Option<u64>,
+    /// Waiting for server response (TTFB) — network round-trip latency plus
+    /// backend processing time until response headers arrive.
+    #[serde(default)]
+    pub waiting_ms: u64,
+    /// Time spent downloading the complete upstream response body. `0` for
+    /// empty or streamed responses.
+    #[serde(default)]
+    pub download_ms: u64,
+    /// Post-response pipeline processing (response rewrites, scripts/plugins,
+    /// and response breakpoints).
+    #[serde(default)]
+    pub processing_ms: u64,
+    /// Whether an existing pooled keep-alive / HTTP/2 connection was reused.
+    #[serde(default)]
+    pub conn_reused: bool,
+    /// Total time a streaming response (e.g. SSE, NDJSON) stayed open before
+    /// closing. Kept separate from `duration_ms` so latency metrics stay
+    /// aligned with TTFB.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_duration_ms: Option<u64>,
+    /// Whether the response was relayed incrementally as a stream.
+    #[serde(default)]
+    pub streaming: bool,
+}
+
 /// Response data structure
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct ResponseData {
@@ -142,6 +197,10 @@ pub struct ResponseData {
     /// Defaults to `None`; the storage layer treats `None` as `"HTTP/1.1"`.
     #[serde(default)]
     pub http_version: Option<String>,
+    /// Optional per-phase timing breakdown captured by the proxy pipeline.
+    /// Boxed to keep `ResponseData` compact on short-circuit and enum paths.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub timing: Option<Box<ResponseTiming>>,
 }
 
 impl ResponseData {
@@ -735,6 +794,7 @@ mod tests {
                 content_type: Some("application/json".to_string()),
                 duration_ms: 150,
                 http_version: None,
+                timing: None,
             };
 
             assert_eq!(response.status_code, 200);
@@ -752,6 +812,7 @@ mod tests {
                 content_type: None,
                 duration_ms: 50,
                 http_version: None,
+                timing: None,
             };
 
             let json = serde_json::to_string(&response).unwrap();
@@ -803,6 +864,7 @@ mod tests {
                 content_type: None,
                 duration_ms: 0,
                 http_version: None,
+                timing: None,
             };
             assert_eq!(response.http_version_label(), "HTTP/1.1");
         }
@@ -817,6 +879,7 @@ mod tests {
                 content_type: None,
                 duration_ms: 0,
                 http_version: Some("HTTP/2".to_string()),
+                timing: None,
             };
             assert_eq!(response.http_version_label(), "HTTP/2");
         }
@@ -963,6 +1026,7 @@ mod tests {
                 content_type: Some("application/json".to_string()),
                 duration_ms: 100,
                 http_version: None,
+                timing: None,
             }
         }
 

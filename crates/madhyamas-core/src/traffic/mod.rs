@@ -11,6 +11,6 @@ pub use events::{
 pub use store::TrafficStore;
 pub use types::{
     device_session_id, device_session_name, host_matches_pattern, CaptureStats, FocusHost,
-    HttpMethod, ImportResult, PaginatedTraffic, RequestData, ResponseData, Session, TrafficCursor,
-    TrafficEntry, TrafficFilter,
+    HttpMethod, ImportResult, PaginatedTraffic, RequestData, ResponseData, ResponseTiming, Session,
+    TrafficCursor, TrafficEntry, TrafficFilter,
 };

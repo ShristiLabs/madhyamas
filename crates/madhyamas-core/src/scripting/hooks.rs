@@ -257,6 +257,7 @@ impl ScriptResponse {
             content_type: self.headers.get("Content-Type").cloned(),
             duration_ms: 0,
             http_version: None,
+            timing: None,
         }
     }
 }

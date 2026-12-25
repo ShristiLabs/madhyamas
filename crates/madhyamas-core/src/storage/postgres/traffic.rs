@@ -57,7 +57,7 @@ const SIZE_CHECK_INTERVAL: usize = 100;
 const SCHEMA_CORE_STMTS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS sessions (id TEXT PRIMARY KEY, name TEXT, created_at BIGINT, updated_at BIGINT)",
     "CREATE TABLE IF NOT EXISTS requests (id TEXT PRIMARY KEY, session_id TEXT NOT NULL, method TEXT NOT NULL, url TEXT NOT NULL, host TEXT NOT NULL, path TEXT NOT NULL, headers TEXT, body BYTEA, content_type TEXT, timestamp BIGINT, modified BOOLEAN DEFAULT FALSE, notes TEXT, is_passthrough BOOLEAN DEFAULT FALSE, http_version TEXT, script_intercepted BOOLEAN DEFAULT FALSE, client_addr TEXT, device_id TEXT)",
-    "CREATE TABLE IF NOT EXISTS responses (request_id TEXT PRIMARY KEY, status_code INTEGER NOT NULL, status_message TEXT, headers TEXT, body BYTEA, content_type TEXT, duration_ms BIGINT, http_version TEXT)",
+    "CREATE TABLE IF NOT EXISTS responses (request_id TEXT PRIMARY KEY, status_code INTEGER NOT NULL, status_message TEXT, headers TEXT, body BYTEA, content_type TEXT, duration_ms BIGINT, http_version TEXT, timing_json TEXT)",
     "CREATE INDEX IF NOT EXISTS idx_requests_session ON requests(session_id)",
     "CREATE INDEX IF NOT EXISTS idx_requests_url ON requests(url)",
     "CREATE INDEX IF NOT EXISTS idx_requests_method ON requests(method)",
@@ -108,6 +108,7 @@ const SCHEMA_OPTIMIZED_STMTS: &[&str] = &[
 const SCHEMA_REQUESTS_MIGRATIONS: &[&str] = &[
     "ALTER TABLE requests ADD COLUMN IF NOT EXISTS client_addr TEXT",
     "ALTER TABLE requests ADD COLUMN IF NOT EXISTS device_id TEXT",
+    "ALTER TABLE responses ADD COLUMN IF NOT EXISTS timing_json TEXT",
 ];
 
 /// DDL for the tiered body storage table. Bodies >= 4KB are stored here
@@ -919,17 +920,22 @@ impl TrafficStoreBackend for PostgresTrafficStore {
             clamped_body
         };
         let content_type = response.content_type.as_ref();
+        let timing_json = response
+            .timing
+            .as_ref()
+            .and_then(|t| serde_json::to_string(t).ok());
 
         sqlx::query(
-            "INSERT INTO responses (request_id, status_code, status_message, headers, body, content_type, duration_ms, http_version)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
+            "INSERT INTO responses (request_id, status_code, status_message, headers, body, content_type, duration_ms, http_version, timing_json)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)
              ON CONFLICT (request_id) DO UPDATE SET
                 status_code = EXCLUDED.status_code,
                 status_message = EXCLUDED.status_message,
                 headers = EXCLUDED.headers, body = EXCLUDED.body,
                 content_type = EXCLUDED.content_type,
                 duration_ms = EXCLUDED.duration_ms,
-                http_version = EXCLUDED.http_version",
+                http_version = EXCLUDED.http_version,
+                timing_json = EXCLUDED.timing_json",
         )
         .bind(request_id)
         .bind(response.status_code as i32)
@@ -939,6 +945,7 @@ impl TrafficStoreBackend for PostgresTrafficStore {
         .bind(content_type)
         .bind(response.duration_ms as i64)
         .bind(response.http_version.as_deref())
+        .bind(timing_json.as_deref())
         .execute(&self.pool)
         .await?;
 
@@ -1008,7 +1015,7 @@ impl TrafficStoreBackend for PostgresTrafficStore {
             "SELECT r.id, r.session_id, r.method, r.url, r.host, r.path, r.headers, ",
         );
         qb.push(body_cols);
-        qb.push(", r.content_type, r.timestamp, r.modified, r.notes, r.is_passthrough, r.http_version, r.script_intercepted, r.client_addr, r.device_id, rs.status_code, rs.status_message, rs.headers AS resp_headers, rs.content_type AS resp_content_type, rs.duration_ms, rs.http_version AS resp_http_version FROM requests r LEFT JOIN responses rs ON r.id = rs.request_id ");
+        qb.push(", r.content_type, r.timestamp, r.modified, r.notes, r.is_passthrough, r.http_version, r.script_intercepted, r.client_addr, r.device_id, rs.status_code, rs.status_message, rs.headers AS resp_headers, rs.content_type AS resp_content_type, rs.duration_ms, rs.http_version AS resp_http_version, rs.timing_json FROM requests r LEFT JOIN responses rs ON r.id = rs.request_id ");
         // Issue #105: a device filter scopes the query by the device
         // dimension instead of the global current session (see the SQLite
         // implementation for the rationale).
@@ -1144,7 +1151,7 @@ impl TrafficStoreBackend for PostgresTrafficStore {
         let row: Option<TrafficRow> = sqlx::query_as::<_, TrafficRow>(
             "SELECT r.id, r.session_id, r.method, r.url, r.host, r.path, r.headers, r.body, r.content_type,
                     r.timestamp, r.modified, r.notes, r.is_passthrough, r.http_version, r.script_intercepted, r.client_addr, r.device_id,
-                    rs.status_code, rs.status_message, rs.headers AS resp_headers, rs.body AS resp_body, rs.content_type AS resp_content_type, rs.duration_ms, rs.http_version AS resp_http_version
+                    rs.status_code, rs.status_message, rs.headers AS resp_headers, rs.body AS resp_body, rs.content_type AS resp_content_type, rs.duration_ms, rs.http_version AS resp_http_version, rs.timing_json
              FROM requests r
              LEFT JOIN responses rs ON r.id = rs.request_id
              WHERE r.id = $1",
@@ -1452,7 +1459,7 @@ impl TrafficStoreBackend for PostgresTrafficStore {
         let rows: Vec<TrafficRow> = sqlx::query_as::<_, TrafficRow>(
             "SELECT r.id, r.session_id, r.method, r.url, r.host, r.path, r.headers, r.body, r.content_type,
                     r.timestamp, r.modified, r.notes, r.is_passthrough, r.http_version, r.script_intercepted, r.client_addr, r.device_id,
-                    rs.status_code, rs.status_message, rs.headers AS resp_headers, rs.body AS resp_body, rs.content_type AS resp_content_type, rs.duration_ms, rs.http_version AS resp_http_version
+                    rs.status_code, rs.status_message, rs.headers AS resp_headers, rs.body AS resp_body, rs.content_type AS resp_content_type, rs.duration_ms, rs.http_version AS resp_http_version, rs.timing_json
              FROM requests r
              LEFT JOIN responses rs ON r.id = rs.request_id
              WHERE r.session_id = $1
@@ -1753,6 +1760,7 @@ struct TrafficRow {
     resp_content_type: Option<String>,
     duration_ms: Option<i64>,
     resp_http_version: Option<String>,
+    timing_json: Option<String>,
 }
 
 /// Convert a [`TrafficRow`] into a [`TrafficEntry`].
@@ -1784,6 +1792,11 @@ fn row_to_entry(row: TrafficRow) -> TrafficEntry {
             .and_then(|h| serde_json::from_str(h).ok())
             .unwrap_or_default();
 
+        let timing = row
+            .timing_json
+            .as_deref()
+            .and_then(|s| serde_json::from_str(s).ok());
+
         ResponseData {
             status_code: code as u16,
             status_message: row.status_message,
@@ -1792,6 +1805,7 @@ fn row_to_entry(row: TrafficRow) -> TrafficEntry {
             content_type: row.resp_content_type,
             duration_ms: row.duration_ms.unwrap_or(0) as u64,
             http_version: row.resp_http_version,
+            timing,
         }
     });
 

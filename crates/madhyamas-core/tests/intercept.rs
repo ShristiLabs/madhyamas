@@ -609,6 +609,7 @@ async fn no_caching_template_strips_and_sets_response_headers() {
         content_type: Some("text/html".to_string()),
         duration_ms: 0,
         http_version: None,
+        timing: None,
     };
 
     manager.rewrite_response(&request, &mut response, None);
@@ -755,6 +756,7 @@ async fn block_cookies_template_strips_set_cookie_response_header() {
         content_type: Some("text/html".to_string()),
         duration_ms: 0,
         http_version: None,
+        timing: None,
     };
 
     manager.rewrite_response(&request, &mut response, None);
@@ -975,6 +977,7 @@ async fn device_scoped_breakpoint_pauses_only_bound_device() {
         content_type: None,
         duration_ms: 0,
         http_version: None,
+        timing: None,
     };
 
     // The bound device pauses...

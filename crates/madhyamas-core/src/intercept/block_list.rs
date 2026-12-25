@@ -458,6 +458,7 @@ impl BlockListManager {
                 content_type: Some(entry.content_type),
                 duration_ms: 0,
                 http_version: None,
+                timing: None,
             });
         }
         InterceptAction::Continue

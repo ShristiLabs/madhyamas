@@ -25,6 +25,7 @@ fn make_response(body: &[u8], content_type: Option<&str>) -> ResponseData {
         content_type: content_type.map(|s| s.to_string()),
         duration_ms: 42,
         http_version: None,
+        timing: None,
     }
 }
 
@@ -290,6 +291,7 @@ fn test_metadata_sidecar() {
         content_type: Some("application/json".to_string()),
         duration_ms: 145,
         http_version: None,
+        timing: None,
     };
     let ts = Utc::now();
 

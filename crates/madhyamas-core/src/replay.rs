@@ -433,6 +433,7 @@ impl ReplayManager {
             content_type,
             duration_ms: 0,
             http_version: None,
+            timing: None,
         })
     }
 }
@@ -738,6 +739,7 @@ mod tests {
                 content_type: Some("text/plain".to_string()),
                 duration_ms: 150,
                 http_version: None,
+                timing: None,
             };
 
             let result = ReplayResult::success("saved-123", request.clone(), response.clone(), 150);
@@ -776,6 +778,7 @@ mod tests {
                 content_type: None,
                 duration_ms: 50,
                 http_version: None,
+                timing: None,
             };
 
             let result = ReplayResult::success("req-id", request, response, 50);
@@ -1231,6 +1234,7 @@ mod tests {
                 content_type: None,
                 duration_ms,
                 http_version: None,
+                timing: None,
             };
             ReplayResult::success(saved_id, request, response, duration_ms)
         }

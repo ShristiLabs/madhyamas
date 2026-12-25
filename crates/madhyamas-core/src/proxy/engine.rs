@@ -151,6 +151,10 @@ pub struct ProxyEngine {
     /// servers to rate-limit or reject connections, and prevents HTTP/2
     /// stream multiplexing.
     http_client: reqwest::Client,
+    /// Instrumented HTTP/1.1 + HTTP/2 client capturing real DNS, TCP, TLS,
+    /// request-send, and TTFB timings for direct upstream connections.
+    /// `None` when upstream proxy chaining is enabled (falls back to `http_client`).
+    timed_client: Option<Arc<crate::proxy::timed_client::TimedHttpClient>>,
     mock_manager: OnceLock<Arc<MockManager>>,
     rewrite_manager: OnceLock<Arc<RewriteManager>>,
     breakpoint_manager: OnceLock<Arc<BreakpointManager>>,
@@ -275,6 +279,12 @@ impl ProxyEngine {
             client_builder = client_builder.no_proxy();
         }
 
+        let timed_client = if upstream_cfg.proxy_url()?.is_none() {
+            Some(Arc::new(crate::proxy::timed_client::TimedHttpClient::new()))
+        } else {
+            None
+        };
+
         let http_client = client_builder
             .build()
             .map_err(|e| Error::Proxy(format!("Failed to create HTTP client: {}", e)))?;
@@ -284,6 +294,7 @@ impl ProxyEngine {
             cert_manager,
             traffic_store,
             http_client,
+            timed_client,
             mock_manager: OnceLock::new(),
             rewrite_manager: OnceLock::new(),
             breakpoint_manager: OnceLock::new(),
@@ -336,6 +347,7 @@ impl ProxyEngine {
             self.metrics_collector.get(),
             self.memory_manager.get(),
         )
+        .with_timed_client(self.timed_client.clone())
     }
 
     /// Set the mock manager
@@ -1048,6 +1060,7 @@ impl ProxyEngine {
                             content_type: Some("text/plain".to_string()),
                             duration_ms: 0,
                             http_version: Some("HTTP/1.1".to_string()),
+                            timing: None,
                         },
                     )
                     .await;
@@ -1217,6 +1230,7 @@ impl ProxyEngine {
                                 content_type: Some("text/plain".to_string()),
                                 duration_ms: 0,
                                 http_version: Some("HTTP/1.1".to_string()),
+                                timing: None,
                             },
                         )
                         .await;
@@ -1263,6 +1277,7 @@ impl ProxyEngine {
                                 content_type: Some("text/plain".to_string()),
                                 duration_ms: 0,
                                 http_version: Some("HTTP/1.1".to_string()),
+                                timing: None,
                             },
                         )
                         .await;
@@ -1297,6 +1312,7 @@ impl ProxyEngine {
                                 content_type: Some("text/plain".to_string()),
                                 duration_ms: 30000,
                                 http_version: Some("HTTP/1.1".to_string()),
+                                timing: None,
                             },
                         )
                         .await;
@@ -1336,6 +1352,7 @@ impl ProxyEngine {
                     content_type: Some("text/plain".to_string()),
                     duration_ms: 0,
                     http_version: Some("HTTP/1.1".to_string()),
+                    timing: None,
                 },
             )
             .await;
@@ -1606,6 +1623,7 @@ impl ProxyEngine {
             let traffic_store = self.traffic_store.clone();
             let traffic_tx = self.traffic_tx.clone();
             let http_client = self.http_client.clone();
+            let timed_client = self.timed_client.clone();
             let config = self.config.read().clone();
             let mock_manager = self.mock_manager.get().cloned();
             let rewrite_manager = self.rewrite_manager.get().cloned();
@@ -1647,6 +1665,7 @@ impl ProxyEngine {
                     metrics_collector.as_ref(),
                     memory_manager.as_ref(),
                 )
+                .with_timed_client(timed_client)
                 .with_attribution(attribution);
 
                 if let Err(e) =

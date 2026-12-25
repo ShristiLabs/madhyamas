@@ -4,6 +4,7 @@ pub mod attribution;
 mod engine;
 pub mod pipeline;
 pub mod socks;
+pub mod timed_client;
 pub mod upstream_proxy;
 
 pub use attribution::{AttributionContext, ListenerKind};

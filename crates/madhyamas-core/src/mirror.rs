@@ -465,6 +465,7 @@ mod tests {
             content_type: content_type.map(|s| s.to_string()),
             duration_ms: 42,
             http_version: None,
+            timing: None,
         }
     }
 

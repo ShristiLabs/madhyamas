@@ -693,6 +693,7 @@ pub async fn handle_socks5_connection(
                             content_type: Some("text/plain".to_string()),
                             duration_ms: 0,
                             http_version: Some("SOCKS5".to_string()),
+                            timing: None,
                         },
                     )
                     .await;
@@ -718,6 +719,7 @@ pub async fn handle_socks5_connection(
                             content_type: Some("text/plain".to_string()),
                             duration_ms: 30000,
                             http_version: Some("SOCKS5".to_string()),
+                            timing: None,
                         },
                     )
                     .await;
@@ -753,6 +755,7 @@ pub async fn handle_socks5_connection(
                 content_type: Some("text/plain".to_string()),
                 duration_ms: 0,
                 http_version: Some("SOCKS5".to_string()),
+                timing: None,
             },
         )
         .await;

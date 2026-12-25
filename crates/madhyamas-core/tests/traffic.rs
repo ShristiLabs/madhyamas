@@ -39,6 +39,7 @@ fn make_response(body: Option<Vec<u8>>) -> ResponseData {
         content_type: Some("application/json".to_string()),
         duration_ms: 10,
         http_version: Some("HTTP/1.1".to_string()),
+        timing: None,
     }
 }
 
@@ -272,6 +273,7 @@ async fn test_import_har_round_trip() {
         content_type: Some("text/html".to_string()),
         duration_ms: 5,
         http_version: Some("HTTP/1.1".to_string()),
+        timing: None,
     });
     entry1.response_size = Some(entry1.response.as_ref().unwrap().size());
     store.store_request(&entry1).await.expect("store req1");

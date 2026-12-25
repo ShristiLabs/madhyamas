@@ -44,6 +44,7 @@ fn make_response() -> ResponseData {
         content_type: Some("application/json".to_string()),
         duration_ms: 42,
         http_version: Some("HTTP/1.1".to_string()),
+        timing: None,
     }
 }
 
