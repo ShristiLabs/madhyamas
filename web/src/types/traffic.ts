@@ -10,6 +10,35 @@ export interface RequestData {
   http_version?: string
 }
 
+export interface ResponseTiming {
+  /** Queueing / stalled time inside the proxy before dispatching upstream
+   *  (block list, rewrites, request scripts/plugins, mock and breakpoint checks). */
+  prep_ms: number
+  /** Simulated latency added by the configured throttle profile. */
+  throttle_ms: number
+  /** DNS lookup time resolving the domain name into an IP address. */
+  dns_ms?: number
+  /** Initial connection (TCP handshake) time. */
+  tcp_ms?: number
+  /** SSL / TLS handshake time for HTTPS connections. */
+  tls_ms?: number
+  /** Time taken transmitting the HTTP request headers and body. */
+  request_sent_ms?: number
+  /** Waiting for server response (TTFB) — network RTT + backend processing
+   *  until response headers arrive. */
+  waiting_ms: number
+  /** Time spent downloading the complete upstream response body. */
+  download_ms: number
+  /** Post-response pipeline processing (rewrites, scripts/plugins, breakpoints). */
+  processing_ms: number
+  /** Whether a pooled keep-alive / HTTP/2 connection was reused. */
+  conn_reused?: boolean
+  /** Total time a streaming response (SSE/NDJSON) stayed open before closing. */
+  stream_duration_ms?: number
+  /** Whether the response was relayed incrementally as a stream. */
+  streaming: boolean
+}
+
 export interface ResponseData {
   status_code: number
   status_message?: string
@@ -19,6 +48,8 @@ export interface ResponseData {
   duration_ms: number
   /** HTTP protocol version of the response (e.g. "HTTP/1.1", "HTTP/2"). */
   http_version?: string
+  /** Optional per-phase timing breakdown captured by the proxy pipeline. */
+  timing?: ResponseTiming
 }
 
 export interface TrafficEntry {

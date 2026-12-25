@@ -21,6 +21,12 @@ import {
 import { JSONPath } from "jsonpath-plus";
 import jmespath from "jmespath";
 import { JsonView } from "@/features/traffic/JsonView";
+import {
+  decodeProtobufWire,
+  formatHexDump,
+  isLikelyBinary,
+  isProtobufContentType,
+} from "@/lib/protobuf";
 import { Input } from "@/components/ui/input";
 import {
   DropdownMenu,
@@ -41,6 +47,19 @@ interface TrafficDetailProps {
 export function TrafficDetail({ entry }: TrafficDetailProps) {
   const { toast } = useToast();
   const [activeTab, setActiveTab] = useState("request");
+  const [showRawRequest, setShowRawRequest] = useState(false);
+  const [showRawResponse, setShowRawResponse] = useState(false);
+
+  const rawRequest = useMemo(() => formatRawRequest(entry), [entry]);
+  const rawResponse = useMemo(() => formatRawResponse(entry), [entry]);
+
+  const handleCopyRaw = useCallback(
+    async (text: string, label: string) => {
+      await navigator.clipboard.writeText(text);
+      toast({ description: `Raw ${label} copied to clipboard` });
+    },
+    [toast],
+  );
 
   const handleCopyCurl = useCallback(async () => {
     const curl = generateCurl(entry);
@@ -184,39 +203,60 @@ export function TrafficDetail({ entry }: TrafficDetailProps) {
 
         <TabsContent value="request" className="m-0" role="tabpanel">
           <div className="p-4 space-y-4">
-            {/* URL Section */}
-            <div>
-              <h4 className="font-semibold mb-2 text-sm">URL</h4>
-              <div className="font-mono text-sm bg-muted p-2 rounded-md break-all">
-                {entry.request.url}
-              </div>
+            <div className="flex items-center justify-end">
+              <button
+                type="button"
+                onClick={() => setShowRawRequest((v) => !v)}
+                className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline"
+              >
+                <FileText className="h-3.5 w-3.5" />
+                {showRawRequest ? "Show formatted" : "View raw"}
+              </button>
             </div>
 
-            {/* HTTP Version */}
-            {entry.request.http_version && (
-              <div>
-                <h4 className="font-semibold mb-2 text-sm">HTTP Version</h4>
-                <div className="font-mono text-sm bg-muted p-2 rounded-md">
-                  {entry.request.http_version}
-                </div>
-              </div>
-            )}
-
-            {/* Request Headers Table */}
-            <div>
-              <h4 className="font-semibold mb-2 text-sm">Headers</h4>
-              <HeadersTable headers={entry.request.headers} />
-            </div>
-
-            {/* Request Body */}
-            <div>
-              <h4 className="font-semibold mb-2 text-sm">Body</h4>
-              <BodyView
-                body={entry.request.body}
-                contentType={entry.request.content_type}
-                headers={entry.request.headers}
+            {showRawRequest ? (
+              <RawMessageView
+                content={rawRequest}
+                isBase64Body={!!entry.request.body?.startsWith("base64:")}
+                onCopy={() => handleCopyRaw(rawRequest, "request")}
               />
-            </div>
+            ) : (
+              <>
+                {/* URL Section */}
+                <div>
+                  <h4 className="font-semibold mb-2 text-sm">URL</h4>
+                  <div className="font-mono text-sm bg-muted p-2 rounded-md break-all">
+                    {entry.request.url}
+                  </div>
+                </div>
+
+                {/* HTTP Version */}
+                {entry.request.http_version && (
+                  <div>
+                    <h4 className="font-semibold mb-2 text-sm">HTTP Version</h4>
+                    <div className="font-mono text-sm bg-muted p-2 rounded-md">
+                      {entry.request.http_version}
+                    </div>
+                  </div>
+                )}
+
+                {/* Request Headers Table */}
+                <div>
+                  <h4 className="font-semibold mb-2 text-sm">Headers</h4>
+                  <HeadersTable headers={entry.request.headers} />
+                </div>
+
+                {/* Request Body */}
+                <div>
+                  <h4 className="font-semibold mb-2 text-sm">Body</h4>
+                  <BodyView
+                    body={entry.request.body}
+                    contentType={entry.request.content_type}
+                    headers={entry.request.headers}
+                  />
+                </div>
+              </>
+            )}
           </div>
         </TabsContent>
 
@@ -224,56 +264,77 @@ export function TrafficDetail({ entry }: TrafficDetailProps) {
           <div className="p-4 space-y-4">
             {entry.response ? (
               <>
-                {/* HTTP Status */}
-                <div>
-                  <h4 className="font-semibold mb-2 text-sm">Status</h4>
-                  <div className="flex items-center gap-2">
-                    <span
-                      className={`font-mono font-bold px-2 py-1 rounded text-sm ${
-                        entry.response.status_code >= 200 &&
-                        entry.response.status_code < 300
-                          ? "bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200"
-                          : entry.response.status_code >= 300 &&
-                              entry.response.status_code < 400
-                            ? "bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200"
-                            : entry.response.status_code >= 400 &&
-                                entry.response.status_code < 500
-                              ? "bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200"
-                              : "bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200"
-                      }`}
-                    >
-                      {entry.response.status_code}{" "}
-                      {entry.response.status_message || ""}
-                    </span>
-                  </div>
+                <div className="flex items-center justify-end">
+                  <button
+                    type="button"
+                    onClick={() => setShowRawResponse((v) => !v)}
+                    className="inline-flex items-center gap-1.5 text-xs font-medium text-primary hover:underline"
+                  >
+                    <FileText className="h-3.5 w-3.5" />
+                    {showRawResponse ? "Show formatted" : "View raw"}
+                  </button>
                 </div>
 
-                {/* HTTP Version (response) */}
-                {entry.response.http_version && (
-                  <div>
-                    <h4 className="font-semibold mb-2 text-sm">HTTP Version</h4>
-                    <div className="font-mono text-sm bg-muted p-2 rounded-md">
-                      {entry.response.http_version}
-                    </div>
-                  </div>
-                )}
-
-                {/* Response Headers Table */}
-                <div>
-                  <h4 className="font-semibold mb-2 text-sm">Headers</h4>
-                  <HeadersTable headers={entry.response.headers} />
-                </div>
-
-                {/* Response Body */}
-                <div>
-                  <h4 className="font-semibold mb-2 text-sm">Body</h4>
-                  <BodyView
-                    body={entry.response.body}
-                    contentType={entry.response.content_type}
-                    headers={entry.response.headers}
-                    entryId={entry.id}
+                {showRawResponse ? (
+                  <RawMessageView
+                    content={rawResponse}
+                    isBase64Body={!!entry.response.body?.startsWith("base64:")}
+                    onCopy={() => handleCopyRaw(rawResponse, "response")}
                   />
-                </div>
+                ) : (
+                  <>
+                    {/* HTTP Status */}
+                    <div>
+                      <h4 className="font-semibold mb-2 text-sm">Status</h4>
+                      <div className="flex items-center gap-2">
+                        <span
+                          className={`font-mono font-bold px-2 py-1 rounded text-sm ${
+                            entry.response.status_code >= 200 &&
+                            entry.response.status_code < 300
+                              ? "bg-green-100 text-green-800 dark:bg-green-900 dark:text-green-200"
+                              : entry.response.status_code >= 300 &&
+                                  entry.response.status_code < 400
+                                ? "bg-blue-100 text-blue-800 dark:bg-blue-900 dark:text-blue-200"
+                                : entry.response.status_code >= 400 &&
+                                    entry.response.status_code < 500
+                                  ? "bg-yellow-100 text-yellow-800 dark:bg-yellow-900 dark:text-yellow-200"
+                                  : "bg-red-100 text-red-800 dark:bg-red-900 dark:text-red-200"
+                          }`}
+                        >
+                          {entry.response.status_code}{" "}
+                          {entry.response.status_message || ""}
+                        </span>
+                      </div>
+                    </div>
+
+                    {/* HTTP Version (response) */}
+                    {entry.response.http_version && (
+                      <div>
+                        <h4 className="font-semibold mb-2 text-sm">HTTP Version</h4>
+                        <div className="font-mono text-sm bg-muted p-2 rounded-md">
+                          {entry.response.http_version}
+                        </div>
+                      </div>
+                    )}
+
+                    {/* Response Headers Table */}
+                    <div>
+                      <h4 className="font-semibold mb-2 text-sm">Headers</h4>
+                      <HeadersTable headers={entry.response.headers} />
+                    </div>
+
+                    {/* Response Body */}
+                    <div>
+                      <h4 className="font-semibold mb-2 text-sm">Body</h4>
+                      <BodyView
+                        body={entry.response.body}
+                        contentType={entry.response.content_type}
+                        headers={entry.response.headers}
+                        entryId={entry.id}
+                      />
+                    </div>
+                  </>
+                )}
               </>
             ) : (
               <div className="text-muted-foreground">No response yet</div>
@@ -282,56 +343,7 @@ export function TrafficDetail({ entry }: TrafficDetailProps) {
         </TabsContent>
 
         <TabsContent value="timing" className="m-0" role="tabpanel">
-          <div className="p-4 space-y-4">
-            <div>
-              <h4 className="font-semibold mb-3 text-sm">Request Timing</h4>
-              <MiniWaterfall entry={entry} />
-              <div className="space-y-2">
-                <div className="flex justify-between items-center py-2 border-b">
-                  <span className="text-sm text-muted-foreground">
-                    Timestamp
-                  </span>
-                  <span className="font-mono text-sm">
-                    {new Date(entry.timestamp).toLocaleString()}
-                  </span>
-                </div>
-                {entry.response && (
-                  <>
-                    <div className="flex justify-between items-center py-2 border-b">
-                      <span className="text-sm text-muted-foreground">
-                        Duration
-                      </span>
-                      <span className="font-mono text-sm font-semibold">
-                        {entry.response.duration_ms}ms
-                      </span>
-                    </div>
-                    <div className="flex justify-between items-center py-2 border-b">
-                      <span className="text-sm text-muted-foreground">
-                        Request Size
-                      </span>
-                      <span className="font-mono text-sm">
-                        {formatBytes(
-                          entry.request_size ?? entry.request.body?.length ?? 0
-                        )}
-                      </span>
-                    </div>
-                    <div className="flex justify-between items-center py-2 border-b">
-                      <span className="text-sm text-muted-foreground">
-                        Response Size
-                      </span>
-                      <span className="font-mono text-sm">
-                        {formatBytes(
-                          entry.response_size ??
-                            entry.response?.body?.length ??
-                            0
-                        )}
-                      </span>
-                    </div>
-                  </>
-                )}
-              </div>
-            </div>
-          </div>
+          <TimingPanel entry={entry} />
         </TabsContent>
 
         {entry.script_intercepted && (
@@ -436,6 +448,70 @@ interface BodyViewProps {
   entryId?: string;
 }
 
+function formatRawRequest(entry: TrafficEntry): string {
+  const req = entry.request;
+  const version = req.http_version || "HTTP/1.1";
+  const target = req.path || "/";
+  const lines: string[] = [`${req.method} ${target} ${version}`];
+  const hasHost = Object.keys(req.headers).some(
+    (k) => k.toLowerCase() === "host",
+  );
+  if (!hasHost && req.host) {
+    lines.push(`Host: ${req.host}`);
+  }
+  for (const [k, v] of Object.entries(req.headers)) {
+    lines.push(`${k}: ${v}`);
+  }
+  if (req.body !== undefined && req.body !== "") {
+    lines.push("", req.body);
+  }
+  return lines.join("\n");
+}
+
+function formatRawResponse(entry: TrafficEntry): string {
+  const resp = entry.response;
+  if (!resp) return "";
+  const version = resp.http_version || "HTTP/1.1";
+  const statusText = resp.status_message ? ` ${resp.status_message}` : "";
+  const lines: string[] = [`${version} ${resp.status_code}${statusText}`];
+  for (const [k, v] of Object.entries(resp.headers)) {
+    lines.push(`${k}: ${v}`);
+  }
+  if (resp.body !== undefined && resp.body !== "") {
+    lines.push("", resp.body);
+  }
+  return lines.join("\n");
+}
+
+function RawMessageView({
+  content,
+  isBase64Body,
+  onCopy,
+}: {
+  content: string;
+  isBase64Body: boolean;
+  onCopy: () => void;
+}) {
+  return (
+    <div className="space-y-2">
+      <div className="flex items-center justify-between gap-2">
+        <span className="text-xs text-muted-foreground">
+          {isBase64Body
+            ? "Raw HTTP message (binary/compressed body shown as captured with base64: prefix)"
+            : "Raw HTTP message"}
+        </span>
+        <Button variant="ghost" size="sm" onClick={onCopy} className="h-7 px-2 text-xs">
+          <Copy className="h-3.5 w-3.5 mr-1" />
+          Copy raw
+        </Button>
+      </div>
+      <pre className="font-mono text-xs bg-muted border border-border rounded-md p-3 overflow-x-auto whitespace-pre-wrap break-all leading-relaxed select-text">
+        {content}
+      </pre>
+    </div>
+  );
+}
+
 function HeadersTable({ headers }: { headers: Record<string, string> }) {
   const entries = Object.entries(headers);
 
@@ -497,31 +573,486 @@ function miniBarColor(statusCode?: number): string {
   }
 }
 
-function MiniWaterfall({ entry }: { entry: TrafficEntry }) {
-  const duration = entry.response?.duration_ms ?? 0;
+function formatDuration(ms: number): string {
+  if (ms >= 60_000) {
+    const mins = Math.floor(ms / 60_000);
+    const secs = ((ms % 60_000) / 1000).toFixed(1);
+    return `${mins}m ${secs}s`;
+  }
+  if (ms >= 1000) {
+    return `${(ms / 1000).toFixed(2)}s`;
+  }
+  return `${ms}ms`;
+}
+
+function formatThroughput(bytes: number, ms: number): string | null {
+  if (bytes <= 0 || ms <= 0) return null;
+  const bytesPerSec = (bytes * 1000) / ms;
+  return `${formatBytes(bytesPerSec)}/s`;
+}
+
+interface TimingPhase {
+  key: string;
+  label: string;
+  description: string;
+  ms: number;
+  startOffsetMs: number;
+  colorClass: string;
+  /** Optional status label shown instead of `0ms` (e.g. "Reused", "N/A"). */
+  note?: string;
+  showWhenZero?: boolean;
+  /** Exclude from stacked overview bar / legend when purely informational. */
+  informationalOnly?: boolean;
+}
+
+function TimingPanel({ entry }: { entry: TrafficEntry }) {
+  const response = entry.response;
+  const timing = response?.timing;
+  const requestSize = entry.request_size ?? entry.request.body?.length ?? 0;
+  const responseSize = entry.response_size ?? response?.body?.length ?? 0;
+  const protocol =
+    response?.http_version ?? entry.request.http_version ?? "HTTP/1.1";
+  const isHttps = entry.request.url.toLowerCase().startsWith("https://");
+
+  const hasConnectionMetrics =
+    !!timing &&
+    (timing.conn_reused ||
+      timing.dns_ms !== undefined ||
+      timing.tcp_ms !== undefined ||
+      timing.tls_ms !== undefined);
+
+  const phases: TimingPhase[] = useMemo(() => {
+    if (!timing) return [];
+    const list: TimingPhase[] = [];
+    let cursor = 0;
+
+    const pushPhase = (
+      phase: Omit<TimingPhase, "startOffsetMs">,
+    ) => {
+      list.push({ ...phase, startOffsetMs: cursor });
+      if (!phase.informationalOnly) {
+        cursor += phase.ms;
+      }
+    };
+
+    pushPhase({
+      key: "queueing",
+      label: "Queueing / Stalled",
+      description:
+        "Time spent waiting in the proxy pipeline before opening or acquiring an upstream connection (block list, rewrites, request scripts/plugins, mocks, breakpoints).",
+      ms: timing.prep_ms,
+      colorClass: "bg-slate-400/80",
+      showWhenZero: true,
+    });
+
+    if (timing.throttle_ms > 0) {
+      pushPhase({
+        key: "throttle",
+        label: "Throttle Delay",
+        description:
+          "Artificial latency added by the active throttle profile before dispatching upstream.",
+        ms: timing.throttle_ms,
+        colorClass: "bg-amber-500/85",
+      });
+    }
+
+    const reused = !!timing.conn_reused;
+
+    // DNS Lookup
+    if (hasConnectionMetrics) {
+      pushPhase({
+        key: "dns",
+        label: "DNS Lookup",
+        description:
+          "Time spent resolving the domain name into an IP address.",
+        ms: reused ? 0 : (timing.dns_ms ?? 0),
+        colorClass: "bg-teal-500/85",
+        note: reused ? "Reused" : undefined,
+        showWhenZero: true,
+      });
+
+      // Initial Connection (TCP Handshake)
+      pushPhase({
+        key: "tcp",
+        label: "Initial Connection (TCP)",
+        description:
+          "Time required to establish a TCP connection with the upstream server.",
+        ms: reused ? 0 : (timing.tcp_ms ?? 0),
+        colorClass: "bg-orange-500/85",
+        note: reused ? "Reused" : undefined,
+        showWhenZero: true,
+      });
+
+      // SSL / TLS Handshake (HTTPS only or when recorded)
+      if (isHttps || timing.tls_ms !== undefined) {
+        pushPhase({
+          key: "tls",
+          label: "SSL / TLS Handshake",
+          description:
+            "Time spent negotiating encryption keys and ALPN protocol for HTTPS.",
+          ms: reused ? 0 : (timing.tls_ms ?? 0),
+          colorClass: "bg-fuchsia-500/85",
+          note: reused ? "Reused" : undefined,
+          showWhenZero: true,
+        });
+      }
+    } else {
+      pushPhase({
+        key: "connect-unavailable",
+        label: "DNS / TCP / TLS",
+        description:
+          "Not separated for this request (sent via upstream proxy or captured before connection instrumentation). Included in Waiting (TTFB) below.",
+        ms: 0,
+        colorClass: "bg-teal-500/40",
+        note: "—",
+        informationalOnly: true,
+      });
+    }
+
+    // Request Sent
+    pushPhase({
+      key: "request_sent",
+      label: "Request Sent",
+      description:
+        "Time taken to transmit the HTTP request headers and body to the server.",
+      ms: timing.request_sent_ms ?? 0,
+      colorClass: "bg-indigo-400/90",
+      showWhenZero: true,
+    });
+
+    // Waiting for Server Response (TTFB)
+    pushPhase({
+      key: "waiting",
+      label: "Waiting for Server Response (TTFB)",
+      description:
+        "Time to First Byte — network round-trip latency plus the server's backend processing time before sending response headers back.",
+      ms: timing.waiting_ms,
+      colorClass: "bg-sky-500/85",
+      showWhenZero: true,
+    });
+
+    // Content Download
+    pushPhase({
+      key: "download",
+      label: "Content Download",
+      description: timing.streaming
+        ? "Streamed incrementally to the client (see Stream Open Duration below)."
+        : "Time required to receive the complete response payload from the server.",
+      ms: timing.download_ms,
+      colorClass: "bg-emerald-500/85",
+      showWhenZero: !timing.streaming,
+    });
+
+    // Response Processing (only show when non-zero so standard 7-phase view stays crisp)
+    if (timing.processing_ms > 0) {
+      pushPhase({
+        key: "processing",
+        label: "Response Processing",
+        description:
+          "Post-response proxy work (response rewrites, scripts/plugins, and response breakpoints).",
+        ms: timing.processing_ms,
+        colorClass: "bg-violet-500/85",
+      });
+    }
+
+    return list;
+  }, [timing, hasConnectionMetrics, isHttps]);
+
+  const totalPipelineMs = phases.reduce(
+    (sum, p) => (p.informationalOnly ? sum : sum + p.ms),
+    0,
+  );
+  const scaleMax = Math.max(totalPipelineMs, 1);
+  const downloadSpeed =
+    timing && !timing.streaming
+      ? formatThroughput(response?.body?.length ?? 0, timing.download_ms)
+      : null;
+
+  return (
+    <div className="p-4 space-y-5">
+      <div>
+        <div className="mb-3 flex items-center justify-between gap-2">
+          <div className="flex items-center gap-2">
+            <h4 className="font-semibold text-sm">Request Timing</h4>
+            {timing && hasConnectionMetrics && (
+              <span
+                className={`rounded px-1.5 py-0.5 text-[10px] font-medium ${
+                  timing.conn_reused
+                    ? "bg-muted text-muted-foreground"
+                    : "bg-teal-500/15 text-teal-400"
+                }`}
+              >
+                {timing.conn_reused ? "Connection reused" : "New connection"}
+              </span>
+            )}
+          </div>
+          {response && (
+            <span className="font-mono text-xs text-muted-foreground">
+              {timing?.streaming
+                ? `TTFB ${formatDuration(response.duration_ms)}`
+                : `Total ${formatDuration(timing ? totalPipelineMs : response.duration_ms)}`}
+            </span>
+          )}
+        </div>
+
+        <MiniWaterfall entry={entry} phases={phases} totalMs={totalPipelineMs} />
+
+        {timing && (
+          <div className="space-y-1">
+            <div className="flex items-center justify-between mb-2">
+              <h5 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground">
+                Waterfall Breakdown
+              </h5>
+              <span className="text-[11px] font-mono text-muted-foreground">
+                0ms → {formatDuration(totalPipelineMs)}
+              </span>
+            </div>
+            <div className="divide-y divide-border rounded-md border border-border bg-card">
+              {phases.map((phase) => {
+                const pct =
+                  !phase.informationalOnly && totalPipelineMs > 0
+                    ? (phase.ms / totalPipelineMs) * 100
+                    : 0;
+                const leftPct = (phase.startOffsetMs / scaleMax) * 100;
+                const widthPct =
+                  phase.ms > 0 ? (phase.ms / scaleMax) * 100 : 0;
+                return (
+                  <div key={phase.key} className="p-2.5 space-y-1.5">
+                    <div className="flex items-center justify-between gap-3">
+                      <div className="flex items-center gap-2 min-w-0">
+                        <span
+                          className={`inline-block h-2.5 w-2.5 shrink-0 rounded-sm ${phase.colorClass}`}
+                        />
+                        <span className="text-sm font-medium truncate">
+                          {phase.label}
+                        </span>
+                      </div>
+                      <div className="flex items-center gap-3 shrink-0 font-mono text-xs">
+                        <span className="text-muted-foreground w-14 text-right">
+                          {phase.note
+                            ? phase.note
+                            : totalPipelineMs > 0
+                              ? `${pct.toFixed(1)}%`
+                              : "—"}
+                        </span>
+                        <span className="font-semibold w-16 text-right">
+                          {phase.informationalOnly
+                            ? "—"
+                            : formatDuration(phase.ms)}
+                        </span>
+                      </div>
+                    </div>
+                    <div className="relative h-2 w-full overflow-hidden rounded-sm bg-muted/40">
+                      {widthPct > 0 && (
+                        <div
+                          className={`absolute top-0 bottom-0 rounded-sm ${phase.colorClass}`}
+                          style={{
+                            left: `${Math.min(leftPct, 99.5)}%`,
+                            width: `${widthPct}%`,
+                            minWidth: "2px",
+                          }}
+                          title={`${phase.label}: ${formatDuration(phase.ms)} (starts at ${formatDuration(phase.startOffsetMs)})`}
+                        />
+                      )}
+                    </div>
+                    <p className="text-xs text-muted-foreground leading-relaxed">
+                      {phase.description}
+                    </p>
+                  </div>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
+        {timing?.streaming && (
+          <div className="mt-4 rounded-md border border-sky-500/30 bg-sky-500/10 p-3 space-y-1.5">
+            <div className="flex items-center justify-between text-xs">
+              <span className="font-semibold text-sky-400">
+                Streaming Response (SSE / Push)
+              </span>
+              <span className="font-mono text-sky-300">
+                {timing.stream_duration_ms !== undefined
+                  ? formatDuration(timing.stream_duration_ms)
+                  : "Open"}
+              </span>
+            </div>
+            <div className="flex justify-between text-xs">
+              <span className="text-muted-foreground">
+                Time to First Byte (TTFB)
+              </span>
+              <span className="font-mono">
+                {formatDuration(timing.waiting_ms)}
+              </span>
+            </div>
+            <div className="flex justify-between text-xs">
+              <span className="text-muted-foreground">
+                Stream Open Duration
+              </span>
+              <span className="font-mono">
+                {timing.stream_duration_ms !== undefined
+                  ? formatDuration(timing.stream_duration_ms)
+                  : "In progress"}
+              </span>
+            </div>
+            <p className="text-[11px] text-muted-foreground leading-relaxed pt-0.5">
+              Long-lived streams stay open waiting for server events, so the
+              traffic list Time column reports TTFB rather than total open time.
+            </p>
+          </div>
+        )}
+
+        {response && !timing && (
+          <p className="text-xs text-muted-foreground rounded-md border border-border bg-muted/20 p-2.5">
+            Detailed phase breakdown is not available for this entry (captured
+            before timing instrumentation or served locally without contacting
+            upstream).
+          </p>
+        )}
+      </div>
+
+      <div>
+        <h5 className="text-xs font-semibold uppercase tracking-wide text-muted-foreground mb-2">
+          Summary
+        </h5>
+        <div className="divide-y divide-border rounded-md border border-border px-3">
+          <div className="flex justify-between items-center py-2">
+            <span className="text-sm text-muted-foreground">Timestamp</span>
+            <span className="font-mono text-sm">
+              {new Date(entry.timestamp).toLocaleString()}
+            </span>
+          </div>
+          <div className="flex justify-between items-center py-2">
+            <span className="text-sm text-muted-foreground">Protocol</span>
+            <span className="font-mono text-sm">{protocol}</span>
+          </div>
+          {response && (
+            <>
+              <div className="flex justify-between items-center py-2">
+                <span className="text-sm text-muted-foreground">Status</span>
+                <span className="font-mono text-sm">
+                  {response.status_code}
+                  {response.status_message ? ` ${response.status_message}` : ""}
+                </span>
+              </div>
+              <div className="flex justify-between items-center py-2">
+                <span className="text-sm text-muted-foreground">
+                  {timing?.streaming
+                    ? "Response Latency (TTFB)"
+                    : "Upstream Duration"}
+                </span>
+                <span className="font-mono text-sm font-semibold">
+                  {formatDuration(response.duration_ms)}
+                </span>
+              </div>
+              {timing && totalPipelineMs !== response.duration_ms && (
+                <div className="flex justify-between items-center py-2">
+                  <span className="text-sm text-muted-foreground">
+                    Total Pipeline Time
+                  </span>
+                  <span className="font-mono text-sm">
+                    {formatDuration(totalPipelineMs)}
+                  </span>
+                </div>
+              )}
+              <div className="flex justify-between items-center py-2">
+                <span className="text-sm text-muted-foreground">
+                  Request Size
+                </span>
+                <span className="font-mono text-sm">
+                  {formatBytes(requestSize)}
+                </span>
+              </div>
+              <div className="flex justify-between items-center py-2">
+                <span className="text-sm text-muted-foreground">
+                  Response Size
+                </span>
+                <span className="font-mono text-sm">
+                  {formatBytes(responseSize)}
+                </span>
+              </div>
+              {downloadSpeed && (
+                <div className="flex justify-between items-center py-2">
+                  <span className="text-sm text-muted-foreground">
+                    Download Throughput
+                  </span>
+                  <span className="font-mono text-sm">{downloadSpeed}</span>
+                </div>
+              )}
+            </>
+          )}
+        </div>
+      </div>
+    </div>
+  );
+}
+
+function MiniWaterfall({
+  entry,
+  phases,
+  totalMs,
+}: {
+  entry: TrafficEntry;
+  phases: TimingPhase[];
+  totalMs: number;
+}) {
   const hasResponse = !!entry.response;
-  const barColor = miniBarColor(entry.response?.status_code);
-  const scaleMax = Math.max(duration, 100);
-  const barPct = hasResponse ? Math.max((duration / scaleMax) * 100, 1) : 0;
+  const legacyDuration = entry.response?.duration_ms ?? 0;
+  const visiblePhases = phases.filter((p) => !p.informationalOnly);
+  const hasBreakdown = visiblePhases.length > 0;
+  const displayTotal = hasBreakdown ? totalMs : legacyDuration;
+  const scaleMax = Math.max(displayTotal, 100);
 
   return (
     <div className="mb-4 rounded-md border border-border bg-muted/20 p-3">
       <div className="mb-1.5 flex items-center justify-between text-2xs text-muted-foreground">
-        <span>Duration</span>
+        <span>
+          {hasBreakdown ? "Timeline Overview" : "Duration"}
+        </span>
         <span className="font-mono">
-          {hasResponse ? `${duration}ms` : "Pending"}
+          {hasResponse ? formatDuration(displayTotal) : "Pending"}
         </span>
       </div>
-      <div className="relative h-4 w-full overflow-hidden rounded-sm bg-muted/40">
-        <div
-          className={`absolute top-0 left-0 h-full rounded-sm ${barColor}`}
-          style={{ width: `${barPct}%` }}
-        />
+      <div className="relative flex h-5 w-full overflow-hidden rounded-sm bg-muted/40">
+        {hasResponse && hasBreakdown ? (
+          visiblePhases.map((phase) => {
+            if (phase.ms <= 0) return null;
+            const widthPct = (phase.ms / scaleMax) * 100;
+            return (
+              <div
+                key={phase.key}
+                className={`h-full ${phase.colorClass} transition-all`}
+                style={{ width: `${widthPct}%`, minWidth: "2px" }}
+                title={`${phase.label}: ${formatDuration(phase.ms)}`}
+              />
+            );
+          })
+        ) : hasResponse ? (
+          <div
+            className={`h-full rounded-sm ${miniBarColor(entry.response?.status_code)}`}
+            style={{ width: `${Math.max((legacyDuration / scaleMax) * 100, 1)}%` }}
+          />
+        ) : null}
       </div>
-      <div className="mt-1 flex justify-between text-2xs text-muted-foreground">
+      <div className="mt-1 flex justify-between text-2xs text-muted-foreground font-mono">
         <span>0ms</span>
-        <span>{scaleMax >= 1000 ? `${(scaleMax / 1000).toFixed(1)}s` : `${scaleMax}ms`}</span>
+        <span>{formatDuration(Math.round(scaleMax / 2))}</span>
+        <span>{formatDuration(scaleMax)}</span>
       </div>
+      {hasBreakdown && (
+        <div className="mt-2.5 flex flex-wrap gap-x-3 gap-y-1 text-[11px] text-muted-foreground">
+          {visiblePhases
+            .filter((p) => p.ms > 0 || p.showWhenZero)
+            .map((p) => (
+              <span key={p.key} className="inline-flex items-center gap-1.5">
+                <span
+                  className={`inline-block h-2 w-2 rounded-sm ${p.colorClass}`}
+                />
+                <span>{p.label}</span>
+              </span>
+            ))}
+        </div>
+      )}
     </div>
   );
 }
@@ -534,6 +1065,9 @@ function BodyView({ body, contentType, headers, entryId }: BodyViewProps) {
   const [showAsImage, setShowAsImage] = useState(true);
   const [queryMode, setQueryMode] = useState<JsonQueryMode>("none");
   const [queryString, setQueryString] = useState("");
+  const [binaryViewMode, setBinaryViewMode] = useState<
+    "decoded" | "hex" | "text"
+  >("decoded");
 
   // Check for Content-Encoding header (case-insensitive)
   const contentEncoding = useMemo(() => {
@@ -736,9 +1270,53 @@ function BodyView({ body, contentType, headers, entryId }: BodyViewProps) {
       "image/bmp": "bmp",
       "image/avif": "avif",
       "image/tiff": "tiff",
+      "application/x-protobuf": "pb",
+      "application/protobuf": "pb",
+      "application/vnd.google.protobuf": "pb",
+      "application/grpc": "bin",
+      "application/octet-stream": "bin",
     };
     return map[ct] || "bin";
   }, [contentType]);
+
+  const isProtobuf = useMemo(
+    () => isProtobufContentType(contentType),
+    [contentType],
+  );
+
+  const isGrpcContent = useMemo(
+    () => contentType?.toLowerCase().includes("application/grpc") ?? false,
+    [contentType],
+  );
+
+  const isBinary = useMemo(() => {
+    if (isImage || isProtobuf) return false;
+    return rawBytes ? isLikelyBinary(rawBytes, contentType) : false;
+  }, [isImage, isProtobuf, rawBytes, contentType]);
+
+  const protoResult = useMemo(() => {
+    if (!isProtobuf || !rawBytes) return null;
+    return decodeProtobufWire(rawBytes, { grpcFramed: isGrpcContent });
+  }, [isProtobuf, rawBytes, isGrpcContent]);
+
+  const hexDump = useMemo(() => {
+    if ((!isProtobuf && !isBinary) || !rawBytes) return "";
+    return formatHexDump(rawBytes);
+  }, [isProtobuf, isBinary, rawBytes]);
+
+  // Effective view mode for protobuf/binary bodies.
+  const activeBinaryMode = useMemo(() => {
+    if (isProtobuf) {
+      if (binaryViewMode === "decoded" && protoResult && !protoResult.ok) {
+        return "hex";
+      }
+      return binaryViewMode;
+    }
+    if (isBinary) {
+      return binaryViewMode === "text" ? "text" : "hex";
+    }
+    return "text";
+  }, [isProtobuf, isBinary, binaryViewMode, protoResult]);
 
   const handleDownload = useCallback(() => {
     if (!rawBytes) return;
@@ -804,6 +1382,12 @@ function BodyView({ body, contentType, headers, entryId }: BodyViewProps) {
   }, [queryMode, queryString, parsedJson, queryResult]);
 
   const displayBody = useMemo(() => {
+    if (isProtobuf || isBinary) {
+      if (activeBinaryMode === "hex") return hexDump;
+      if (activeBinaryMode === "decoded" && protoResult?.ok) {
+        return JSON.stringify(protoResult.data, null, 2);
+      }
+    }
     if (!decodedBody) return "";
 
     // If query produced an error, show it
@@ -811,7 +1395,16 @@ function BodyView({ body, contentType, headers, entryId }: BodyViewProps) {
       return `Query error: ${queryResult.error}`;
     }
     return decodedBody;
-  }, [isJson, decodedBody, queryResult]);
+  }, [
+    isProtobuf,
+    isBinary,
+    activeBinaryMode,
+    hexDump,
+    protoResult,
+    decodedBody,
+    isJson,
+    queryResult,
+  ]);
 
   const handleCopy = async () => {
     await navigator.clipboard.writeText(displayBody);
@@ -868,16 +1461,62 @@ function BodyView({ body, contentType, headers, entryId }: BodyViewProps) {
             )}
           </Button>
         )}
-        {isImage && rawBytes && (
+        {(isImage || isProtobuf || isBinary) && rawBytes && (
           <Button
             variant="outline"
             size="sm"
             onClick={handleDownload}
-            title="Download image"
+            title={
+              isImage
+                ? "Download image"
+                : isProtobuf
+                  ? "Download raw protobuf (.pb)"
+                  : "Download binary body"
+            }
           >
             <Download className="h-4 w-4 mr-1" />
             Download
           </Button>
+        )}
+        {(isProtobuf || isBinary) && rawBytes && (
+          <div className="inline-flex items-center rounded-md border border-border bg-muted/40 p-0.5">
+            {isProtobuf && (
+              <button
+                type="button"
+                onClick={() => setBinaryViewMode("decoded")}
+                disabled={!protoResult?.ok}
+                className={`px-2 py-0.5 text-xs rounded-sm font-medium transition-colors ${
+                  activeBinaryMode === "decoded"
+                    ? "bg-background text-foreground shadow-sm"
+                    : "text-muted-foreground hover:text-foreground disabled:opacity-40"
+                }`}
+              >
+                Decoded
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setBinaryViewMode("hex")}
+              className={`px-2 py-0.5 text-xs rounded-sm font-medium transition-colors ${
+                activeBinaryMode === "hex"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              Hex
+            </button>
+            <button
+              type="button"
+              onClick={() => setBinaryViewMode("text")}
+              className={`px-2 py-0.5 text-xs rounded-sm font-medium transition-colors ${
+                activeBinaryMode === "text"
+                  ? "bg-background text-foreground shadow-sm"
+                  : "text-muted-foreground hover:text-foreground"
+              }`}
+            >
+              Text
+            </button>
+          </div>
         )}
         {isJson && parsedJson && (
           <DropdownMenu>
@@ -1003,6 +1642,25 @@ function BodyView({ body, contentType, headers, entryId }: BodyViewProps) {
               {contentType} — {formatBytes(rawBytes.length)}
             </p>
           )}
+        </div>
+      ) : isProtobuf && activeBinaryMode === "decoded" && protoResult?.ok ? (
+        <div className="space-y-1.5">
+          <div className="text-[11px] text-muted-foreground">
+            Schema-less Protobuf wire decode (field numbers &amp; values) —{" "}
+            {rawBytes ? formatBytes(rawBytes.length) : ""}
+          </div>
+          <JsonView data={protoResult.data} />
+        </div>
+      ) : (isProtobuf || isBinary) && activeBinaryMode === "hex" ? (
+        <div className="space-y-1.5">
+          {isProtobuf && protoResult && !protoResult.ok && (
+            <div className="text-xs text-warning bg-warning/10 border border-warning/30 rounded-md px-2.5 py-1.5">
+              {protoResult.error}
+            </div>
+          )}
+          <pre className="font-mono text-xs bg-muted p-3 rounded-md overflow-x-auto whitespace-pre leading-relaxed">
+            {highlightBodyText(hexDump, searchTerm)}
+          </pre>
         </div>
       ) : isJson && effectiveJson != null ? (
         <JsonView data={effectiveJson} />
