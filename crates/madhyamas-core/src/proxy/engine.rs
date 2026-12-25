@@ -236,11 +236,13 @@ impl ProxyEngine {
         //   session resumption. This is critical for compatibility — many
         //   servers reject or rate-limit clients that open a new connection
         //   for every request.
-        // - Generous timeout (120s) for slow APIs / large downloads.
+        // - Connect timeout (30s): total request/body timeouts are enforced
+        //   per-call in the pipeline so long-lived SSE / streaming responses
+        //   (e.g. text/event-stream) are never killed at 120s.
         let upstream_cfg = config.read().upstream_proxy.clone();
         let mut client_builder = reqwest::Client::builder()
             .redirect(reqwest::redirect::Policy::none())
-            .timeout(std::time::Duration::from_secs(120))
+            .connect_timeout(std::time::Duration::from_secs(30))
             .pool_idle_timeout(std::time::Duration::from_secs(90))
             .pool_max_idle_per_host(20)
             .gzip(false)
@@ -1456,21 +1458,46 @@ impl ProxyEngine {
         // keep-alive connection carries the same connection_id in logs.
         let connection_id = uuid::Uuid::new_v4().to_string();
 
-        loop {
-            // Read the next HTTP request from the TLS stream
-            let n = match tls_stream.read(&mut buf).await {
-                Ok(0) => {
-                    debug!("TLS client closed connection to {}", host);
-                    return Ok(());
-                }
-                Ok(n) => n,
-                Err(e) => {
-                    debug!("TLS read finished for {}: {}", host, e);
-                    return Ok(());
-                }
-            };
+        const MAX_HEADER_BYTES: usize = 64 * 1024;
+        const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(60);
+        const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-            let mut request_data = match pipeline.parse_http_request(&buf[..n], host, port) {
+        loop {
+            // Read the full HTTP request headers (stopping at `\r\n\r\n`),
+            // handling headers split across multiple TLS records.
+            let mut req_buf = Vec::new();
+            loop {
+                let timeout = if req_buf.is_empty() {
+                    IDLE_READ_TIMEOUT
+                } else {
+                    HEADER_READ_TIMEOUT
+                };
+                let n = match tokio::time::timeout(timeout, tls_stream.read(&mut buf)).await {
+                    Ok(Ok(0)) => {
+                        debug!("TLS client closed connection to {}", host);
+                        return Ok(());
+                    }
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => {
+                        debug!("TLS read finished for {}: {}", host, e);
+                        return Ok(());
+                    }
+                    Err(_) => {
+                        debug!("TLS read timed out for {}", host);
+                        return Ok(());
+                    }
+                };
+                req_buf.extend_from_slice(&buf[..n]);
+                if req_buf.windows(4).any(|w| w == b"\r\n\r\n") {
+                    break;
+                }
+                if req_buf.len() > MAX_HEADER_BYTES {
+                    debug!("TLS request headers exceeded {} bytes for {}", MAX_HEADER_BYTES, host);
+                    return Ok(());
+                }
+            }
+
+            let mut request_data = match pipeline.parse_http_request(&req_buf, host, port, true) {
                 Ok(data) => data,
                 Err(e) => {
                     debug!("Failed to parse request on keep-alive connection: {}", e);
@@ -1677,8 +1704,8 @@ impl ProxyEngine {
 
         let pipeline = self.pipeline().with_attribution(attribution);
 
-        // Create request data
-        let mut request_data = pipeline.parse_http_request(initial_data, host, port)?;
+        // Create request data (plain HTTP listener)
+        let mut request_data = pipeline.parse_http_request(initial_data, host, port, false)?;
 
         // Read the full request body from the client. The initial read in
         // handle_connection may not have captured the entire body (especially
@@ -1740,7 +1767,10 @@ impl ProxyEngine {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        info!("WebSocket upgrade detected (TLS): {}", request_data.url);
+        info!(
+            "WebSocket upgrade detected (TLS): {}",
+            redact_url_query(&request_data.url)
+        );
 
         // Connect to upstream WebSocket server. When upstream proxy chaining
         // is active and the target is not bypassed, tunnel through the proxy.
@@ -1813,7 +1843,7 @@ impl ProxyEngine {
 
         info!(
             "WebSocket connection established (TLS): {}",
-            request_data.url
+            redact_url_query(&request_data.url)
         );
 
         // Track WebSocket connection for metrics.
@@ -1827,13 +1857,13 @@ impl ProxyEngine {
 
         let client_to_server = async {
             if let Err(e) = tokio::io::copy(&mut client_rd, &mut upstream_wr).await {
-                warn!("Error copying client to server: {}", e);
+                log_relay_io_error("client to server", &e);
             }
         };
 
         let server_to_client = async {
             if let Err(e) = tokio::io::copy(&mut upstream_rd, &mut client_wr).await {
-                warn!("Error copying server to client: {}", e);
+                log_relay_io_error("server to client", &e);
             }
         };
 
@@ -1861,7 +1891,10 @@ impl ProxyEngine {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
-        info!("WebSocket upgrade detected (HTTP): {}", request_data.url);
+        info!(
+            "WebSocket upgrade detected (HTTP): {}",
+            redact_url_query(&request_data.url)
+        );
 
         // Connect to upstream WebSocket server. When upstream proxy chaining
         // is active and the target is not bypassed, tunnel through the proxy.
@@ -1923,7 +1956,7 @@ impl ProxyEngine {
 
         info!(
             "WebSocket connection established (HTTP): {}",
-            request_data.url
+            redact_url_query(&request_data.url)
         );
 
         // Track WebSocket connection for metrics.
@@ -1937,13 +1970,13 @@ impl ProxyEngine {
 
         let client_to_server = async {
             if let Err(e) = tokio::io::copy(&mut client_rd, &mut upstream_wr).await {
-                warn!("Error copying client to server: {}", e);
+                log_relay_io_error("client to server", &e);
             }
         };
 
         let server_to_client = async {
             if let Err(e) = tokio::io::copy(&mut upstream_rd, &mut client_wr).await {
-                warn!("Error copying server to client: {}", e);
+                log_relay_io_error("server to client", &e);
             }
         };
 
@@ -2420,7 +2453,7 @@ async fn process_h2_stream(
         }
     }
 
-    let url = format!("https://{}{}", host, path);
+    let url = Pipeline::format_origin_url("https", &host, port, &path);
 
     let mut request_data = RequestData {
         method: method.as_str().into(),
@@ -2442,6 +2475,66 @@ async fn process_h2_stream(
         .await?;
 
     writer.finalize(respond).await
+}
+
+/// Redact sensitive query parameters (`token`, `access_token`, `api_key`, etc.)
+/// before writing a URL to logs.
+fn redact_url_query(raw: &str) -> String {
+    let Ok(mut parsed) = url::Url::parse(raw) else {
+        return raw.to_string();
+    };
+    if parsed.query().is_none() {
+        return raw.to_string();
+    }
+    let mut changed = false;
+    let pairs: Vec<(String, String)> = parsed
+        .query_pairs()
+        .map(|(k, v)| {
+            let kl = k.to_ascii_lowercase();
+            if matches!(
+                kl.as_str(),
+                "token"
+                    | "access_token"
+                    | "id_token"
+                    | "refresh_token"
+                    | "api_key"
+                    | "apikey"
+                    | "secret"
+                    | "password"
+            ) {
+                changed = true;
+                (k.into_owned(), "[REDACTED]".to_string())
+            } else {
+                (k.into_owned(), v.into_owned())
+            }
+        })
+        .collect();
+    if !changed {
+        return raw.to_string();
+    }
+    {
+        let mut qp = parsed.query_pairs_mut();
+        qp.clear();
+        for (k, v) in pairs {
+            qp.append_pair(&k, &v);
+        }
+    }
+    parsed.to_string()
+}
+
+/// Log WebSocket relay I/O errors, downgrading normal abrupt disconnects to debug.
+fn log_relay_io_error(direction: &str, e: &std::io::Error) {
+    match e.kind() {
+        std::io::ErrorKind::ConnectionReset
+        | std::io::ErrorKind::BrokenPipe
+        | std::io::ErrorKind::ConnectionAborted
+        | std::io::ErrorKind::UnexpectedEof => {
+            debug!("WebSocket relay closed ({}): {}", direction, e);
+        }
+        _ => {
+            warn!("Error copying {}: {}", direction, e);
+        }
+    }
 }
 
 /// An [`tokio::io::AsyncWrite`] adapter that buffers the HTTP/1.1 response

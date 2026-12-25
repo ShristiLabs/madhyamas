@@ -658,10 +658,88 @@ impl<'a> Pipeline<'a> {
                 .await;
         }
 
-        // Forward to upstream server
+        // Forward to upstream server (streaming SSE/NDJSON responses through
+        // live instead of buffering the entire body until timeout).
         let start = std::time::Instant::now();
 
-        match self.fetch_upstream_response(request_data).await {
+        let upstream_resp = match self.send_upstream_request(request_data).await {
+            Ok(r) => r,
+            Err(e) => {
+                warn!("Failed to forward request to {}: {}", request_data.url, e);
+                if let Some(metrics) = self.metrics_collector {
+                    metrics.record_error();
+                }
+                let error_detail = format!(
+                    "Proxy error forwarding request to upstream server.\n\n\
+                     Request: {} {}\n\
+                     Error: {}\n\n\
+                     Request headers:\n{}",
+                    request_data.method,
+                    request_data.url,
+                    e,
+                    request_data
+                        .headers
+                        .iter()
+                        .map(|(k, v)| format!("  {}: {}", k, v))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                let error_response = ResponseData {
+                    status_code: 502,
+                    status_message: Some("Bad Gateway".to_string()),
+                    headers: std::collections::HashMap::new(),
+                    body: Some(error_detail.into_bytes()),
+                    content_type: Some("text/plain".to_string()),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    http_version: request_data.http_version.clone(),
+                };
+                if should_capture {
+                    self.traffic_store
+                        .store_response(&entry.id, &error_response)
+                        .await?;
+                    crate::debug_log::log_response(
+                        &self.config.debug_logging,
+                        self.config.max_body_size,
+                        request_data,
+                        &error_response,
+                        "error",
+                        &corr,
+                    );
+                }
+                if let Err(write_err) = self
+                    .write_response_to_client(&error_response, client_stream)
+                    .await
+                {
+                    debug!("Failed to write 502 response to client: {}", write_err);
+                    return Ok(RequestOutcome::Aborted);
+                }
+                return Ok(RequestOutcome::Forwarded);
+            }
+        };
+
+        let resp_content_type = upstream_resp
+            .headers()
+            .get(reqwest::header::CONTENT_TYPE)
+            .and_then(|v| v.to_str().ok());
+
+        if Self::is_streaming_content_type(resp_content_type) {
+            return self
+                .stream_upstream_response(
+                    upstream_resp,
+                    request_data,
+                    &entry.id,
+                    should_capture,
+                    start,
+                    client_stream,
+                    &corr,
+                )
+                .await;
+        }
+
+        match self
+            .read_upstream_response(upstream_resp, request_data.http_version.clone())
+            .await
+        {
             Ok(mut response) => {
                 let duration_ms = start.elapsed().as_millis() as u64;
                 response.duration_ms = duration_ms;
@@ -675,17 +753,56 @@ impl<'a> Pipeline<'a> {
                     );
                 }
 
-                // Run script and plugin response hooks
+                // Run script and plugin response hooks.
+                // Decompress the body into a scratch copy so JS scripts and
+                // WASM plugins can `JSON.parse(response.body)` on gzip/deflate/
+                // brotli/zstd responses; only overwrite the wire body (and
+                // drop `Content-Encoding`) if a hook actually modifies it.
                 #[cfg(any(feature = "scripting", feature = "plugins"))]
                 {
-                    let hook_ctx =
-                        self.run_response_hooks(request_data, &response, &request_id, &session_id);
+                    let encoding = response
+                        .headers
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case("content-encoding"))
+                        .map(|(_, v)| v.to_ascii_lowercase());
+                    let decoded_response =
+                        if let (Some(ref enc), Some(ref body)) = (&encoding, &response.body) {
+                            let mut scratch_headers = std::collections::HashMap::new();
+                            let decoded_body = Pipeline::decompress_body(
+                                Some(enc.as_str()),
+                                body.clone(),
+                                &mut scratch_headers,
+                            )
+                            .unwrap_or_else(|| body.clone());
+                            let mut cloned = response.clone();
+                            cloned.body = Some(decoded_body);
+                            Some(cloned)
+                        } else {
+                            None
+                        };
+                    let hook_ctx = {
+                        let hook_input = decoded_response.as_ref().unwrap_or(&response);
+                        self.run_response_hooks(request_data, hook_input, &request_id, &session_id)
+                    };
                     if let Some(ctx) = hook_ctx {
                         if let Some(ref ext_resp) = ctx.response {
+                            let input_body = decoded_response
+                                .as_ref()
+                                .map(|r| r.body.as_deref())
+                                .unwrap_or(response.body.as_deref());
+                            let body_changed = ext_resp.body.as_deref() != input_body;
                             response.status_code = ext_resp.status_code;
                             response.headers = ext_resp.headers.clone();
-                            if let Some(ref body) = ext_resp.body {
-                                response.body = Some(body.clone());
+                            if body_changed {
+                                response.body = ext_resp.body.clone();
+                                if encoding.is_some() {
+                                    response
+                                        .headers
+                                        .retain(|k, _| !k.eq_ignore_ascii_case("content-encoding"));
+                                }
+                                response
+                                    .headers
+                                    .retain(|k, _| !k.eq_ignore_ascii_case("content-length"));
                             }
                             response.content_type = ext_resp
                                 .content_type
@@ -805,34 +922,34 @@ impl<'a> Pipeline<'a> {
                 if let Some(metrics) = self.metrics_collector {
                     metrics.record_error();
                 }
-                // Store error response so request doesn't remain in "pending" state.
-                // Include the full request details (method, URL, headers) in the
-                // error body so the user can diagnose the failure from the UI.
+                // Build a 502 Bad Gateway response so both the traffic store
+                // (never stuck in "pending") and the client (never hanging on
+                // HTTP/1.1 keep-alive) receive the failure immediately.
+                let error_detail = format!(
+                    "Proxy error forwarding request to upstream server.\n\n\
+                     Request: {} {}\n\
+                     Error: {}\n\n\
+                     Request headers:\n{}",
+                    request_data.method,
+                    request_data.url,
+                    e,
+                    request_data
+                        .headers
+                        .iter()
+                        .map(|(k, v)| format!("  {}: {}", k, v))
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                );
+                let error_response = ResponseData {
+                    status_code: 502,
+                    status_message: Some("Bad Gateway".to_string()),
+                    headers: std::collections::HashMap::new(),
+                    body: Some(error_detail.into_bytes()),
+                    content_type: Some("text/plain".to_string()),
+                    duration_ms: start.elapsed().as_millis() as u64,
+                    http_version: request_data.http_version.clone(),
+                };
                 if should_capture {
-                    let error_detail = format!(
-                        "Proxy error forwarding request to upstream server.\n\n\
-                         Request: {} {}\n\
-                         Error: {}\n\n\
-                         Request headers:\n{}",
-                        request_data.method,
-                        request_data.url,
-                        e,
-                        request_data
-                            .headers
-                            .iter()
-                            .map(|(k, v)| format!("  {}: {}", k, v))
-                            .collect::<Vec<_>>()
-                            .join("\n")
-                    );
-                    let error_response = ResponseData {
-                        status_code: 502,
-                        status_message: Some("Bad Gateway".to_string()),
-                        headers: std::collections::HashMap::new(),
-                        body: Some(error_detail.into_bytes()),
-                        content_type: Some("text/plain".to_string()),
-                        duration_ms: start.elapsed().as_millis() as u64,
-                        http_version: request_data.http_version.clone(),
-                    };
                     self.traffic_store
                         .store_response(&entry.id, &error_response)
                         .await?;
@@ -845,10 +962,37 @@ impl<'a> Pipeline<'a> {
                         &corr,
                     );
                 }
+                if let Err(write_err) = self
+                    .write_response_to_client(&error_response, client_stream)
+                    .await
+                {
+                    debug!("Failed to write 502 response to client: {}", write_err);
+                    return Ok(RequestOutcome::Aborted);
+                }
             }
         }
 
         Ok(RequestOutcome::Forwarded)
+    }
+
+    /// Build a full origin URL preserving scheme and non-default port.
+    ///
+    /// Handles IPv4, hostnames, and bracketed IPv6 literals, and avoids
+    /// duplicating the port when `host` already includes one.
+    pub fn format_origin_url(scheme: &str, host: &str, port: u16, path: &str) -> String {
+        let is_default_port =
+            (scheme == "https" && port == 443) || (scheme == "http" && port == 80);
+        let has_port = if host.starts_with('[') {
+            host.rsplit_once("]:").is_some()
+        } else {
+            host.contains(':')
+        };
+        let authority = if !has_port && !is_default_port {
+            format!("{host}:{port}")
+        } else {
+            host.to_string()
+        };
+        format!("{scheme}://{authority}{path}")
     }
 
     /// Parse HTTP request from bytes
@@ -857,6 +1001,7 @@ impl<'a> Pipeline<'a> {
         data: &[u8],
         host: &str,
         port: u16,
+        is_tls: bool,
     ) -> crate::Result<RequestData> {
         let request_str = String::from_utf8_lossy(data);
         let mut lines = request_str.lines();
@@ -940,9 +1085,17 @@ impl<'a> Pipeline<'a> {
                 (path.to_string(), path.to_string())
             }
         } else {
-            // path is just a path component
-            let scheme = if port == 443 { "https" } else { "http" };
-            (format!("{}://{}{}", scheme, host, path), path.to_string())
+            // path is just a path component — preserve TLS scheme and any
+            // non-default port (e.g. HTTPS CONNECT to host:4318).
+            let scheme = if is_tls || port == 443 {
+                "https"
+            } else {
+                "http"
+            };
+            (
+                Self::format_origin_url(scheme, host, port, path),
+                path.to_string(),
+            )
         };
 
         Ok(RequestData {
@@ -973,25 +1126,44 @@ impl<'a> Pipeline<'a> {
         });
 
         if is_chunked {
-            // For chunked: read raw data until we see the 0\r\n\r\n terminator
+            // For chunked: read raw data until we see the final chunk terminator
+            // (`0\r\n\r\n`, or `0` chunk with optional extension/trailers ending in `\r\n\r\n`).
             let mut raw = body.unwrap_or_default();
 
-            // Check if we already have the terminator
             let has_terminator = |buf: &[u8]| {
-                // Look for "0\r\n\r\n" which marks the end of chunked data
-                buf.windows(5).any(|w| w == b"0\r\n\r\n")
+                if buf.windows(5).any(|w| w == b"0\r\n\r\n") {
+                    return true;
+                }
+                // Handle chunk extension or trailer headers after the zero-length chunk.
+                if let Some(pos) = buf.windows(3).position(|w| w == b"\r\n0") {
+                    let rest = &buf[pos + 3..];
+                    if matches!(rest.first(), Some(b'\r' | b';')) {
+                        return rest.windows(4).any(|w| w == b"\r\n\r\n");
+                    }
+                }
+                false
             };
 
             while !has_terminator(&raw) {
                 let mut chunk = vec![0u8; 65536];
-                match reader.read(&mut chunk).await {
-                    Ok(0) => break, // client closed
-                    Ok(n) => raw.extend_from_slice(&chunk[..n]),
-                    Err(e) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    reader.read(&mut chunk),
+                )
+                .await
+                {
+                    Ok(Ok(0)) => break, // client closed
+                    Ok(Ok(n)) => raw.extend_from_slice(&chunk[..n]),
+                    Ok(Err(e)) => {
                         return Err(Error::Proxy(format!(
                             "Failed to read chunked request body: {}",
                             e
                         )))
+                    }
+                    Err(_) => {
+                        return Err(Error::Proxy(
+                            "Timed out reading chunked request body".into(),
+                        ))
                     }
                 }
             }
@@ -1016,12 +1188,18 @@ impl<'a> Pipeline<'a> {
             // Read more if we don't have the full body yet
             while buf.len() < content_length {
                 let mut chunk = vec![0u8; content_length - buf.len()];
-                match reader.read(&mut chunk).await {
-                    Ok(0) => break, // client closed
-                    Ok(n) => buf.extend_from_slice(&chunk[..n]),
-                    Err(e) => {
+                match tokio::time::timeout(
+                    std::time::Duration::from_secs(30),
+                    reader.read(&mut chunk),
+                )
+                .await
+                {
+                    Ok(Ok(0)) => break, // client closed
+                    Ok(Ok(n)) => buf.extend_from_slice(&chunk[..n]),
+                    Ok(Err(e)) => {
                         return Err(Error::Proxy(format!("Failed to read request body: {}", e)))
                     }
+                    Err(_) => return Err(Error::Proxy("Timed out reading request body".into())),
                 }
             }
 
@@ -1048,21 +1226,198 @@ impl<'a> Pipeline<'a> {
     /// script/rewrite hooks) response to `client_stream` after all
     /// intercept hooks have run.  This ensures that response modifications
     /// made by `on_response` scripts are visible to the client.
-    pub async fn fetch_upstream_response(
+    /// Returns true for long-lived streaming content types (SSE, NDJSON,
+    /// multipart push streams) that must be relayed incrementally instead of
+    /// buffered into memory until EOF.
+    fn is_streaming_content_type(content_type: Option<&str>) -> bool {
+        let Some(ct) = content_type else {
+            return false;
+        };
+        let lower = ct.to_ascii_lowercase();
+        lower.contains("text/event-stream")
+            || lower.contains("application/x-ndjson")
+            || lower.contains("multipart/x-mixed-replace")
+    }
+
+    /// Stream an upstream response (e.g. Server-Sent Events) directly to the
+    /// client using HTTP/1.1 chunked encoding, flushing every chunk immediately.
+    /// Records status + headers right away so the UI never stays on `PENDING`.
+    #[allow(clippy::too_many_arguments)]
+    async fn stream_upstream_response<W: AsyncWriteExt + Unpin>(
+        &self,
+        mut response: reqwest::Response,
+        request_data: &RequestData,
+        entry_id: &str,
+        should_capture: bool,
+        start: std::time::Instant,
+        client_stream: &mut W,
+        corr: &crate::debug_log::LogCorrelation<'_>,
+    ) -> crate::Result<RequestOutcome> {
+        let status_code = response.status().as_u16();
+        let status_reason = response.status().canonical_reason().unwrap_or("OK");
+        let response_headers = Self::extract_response_headers(response.headers());
+        let content_type = response_headers.get("content-type").cloned();
+        let ttfb_ms = start.elapsed().as_millis() as u64;
+
+        // Write headers immediately with chunked transfer encoding so the
+        // client receives the stream without buffering.
+        let mut head = format!("HTTP/1.1 {} {}\r\n", status_code, status_reason);
+        for (k, v) in &response_headers {
+            head.push_str(&format!("{}: {}\r\n", k, v));
+        }
+        head.push_str("Transfer-Encoding: chunked\r\n");
+        head.push_str("Connection: close\r\n\r\n");
+
+        if let Err(e) = client_stream.write_all(head.as_bytes()).await {
+            debug!("Failed to write streaming response headers: {}", e);
+            return Ok(RequestOutcome::Aborted);
+        }
+        if let Err(e) = client_stream.flush().await {
+            debug!("Failed to flush streaming response headers: {}", e);
+            return Ok(RequestOutcome::Aborted);
+        }
+
+        // Persist initial status/headers immediately so the traffic entry
+        // shows `200` (not `PENDING`) while the stream remains open.
+        if should_capture {
+            let initial_response = ResponseData {
+                status_code,
+                status_message: Some(status_reason.to_string()),
+                headers: response_headers.clone(),
+                body: None,
+                content_type: content_type.clone(),
+                duration_ms: ttfb_ms,
+                http_version: request_data.http_version.clone(),
+            };
+            let _ = self
+                .traffic_store
+                .store_response(entry_id, &initial_response)
+                .await;
+        }
+
+        info!(
+            "{} {} -> {} (streaming, {}ms TTFB)",
+            request_data.method, request_data.url, status_code, ttfb_ms
+        );
+
+        let max_capture = self.config.max_body_size.min(256 * 1024);
+        let mut captured = Vec::new();
+        let mut truncated = false;
+
+        loop {
+            match response.chunk().await {
+                Ok(Some(chunk)) => {
+                    if chunk.is_empty() {
+                        continue;
+                    }
+                    if captured.len() < max_capture {
+                        let remaining = max_capture - captured.len();
+                        let take = remaining.min(chunk.len());
+                        captured.extend_from_slice(&chunk[..take]);
+                        if take < chunk.len() {
+                            truncated = true;
+                        }
+                    } else {
+                        truncated = true;
+                    }
+
+                    let frame_head = format!("{:x}\r\n", chunk.len());
+                    if client_stream.write_all(frame_head.as_bytes()).await.is_err()
+                        || client_stream.write_all(&chunk).await.is_err()
+                        || client_stream.write_all(b"\r\n").await.is_err()
+                        || client_stream.flush().await.is_err()
+                    {
+                        debug!("Streaming client closed for {}", request_data.url);
+                        break;
+                    }
+                }
+                Ok(None) => {
+                    let _ = client_stream.write_all(b"0\r\n\r\n").await;
+                    let _ = client_stream.flush().await;
+                    break;
+                }
+                Err(e) => {
+                    debug!("Upstream stream ended for {}: {}", request_data.url, e);
+                    break;
+                }
+            }
+        }
+
+        let total_ms = start.elapsed().as_millis() as u64;
+        if truncated {
+            captured.extend_from_slice(b"\n...[stream preview truncated]");
+        }
+        let captured_len = captured.len();
+        // Keep `duration_ms` as TTFB so the UI Time column and latency metrics
+        // reflect proxy/upstream response latency, not how long the SSE stream
+        // stayed open waiting for push events.
+        let final_response = ResponseData {
+            status_code,
+            status_message: Some(status_reason.to_string()),
+            headers: response_headers,
+            body: if captured.is_empty() {
+                None
+            } else {
+                Some(captured)
+            },
+            content_type,
+            duration_ms: ttfb_ms,
+            http_version: request_data.http_version.clone(),
+        };
+        if should_capture {
+            let _ = self
+                .traffic_store
+                .store_response(entry_id, &final_response)
+                .await;
+            crate::debug_log::log_response(
+                &self.config.debug_logging,
+                self.config.max_body_size,
+                request_data,
+                &final_response,
+                "upstream-stream",
+                corr,
+            );
+        }
+        self.record_response_metrics(&final_response, std::time::Duration::from_millis(ttfb_ms));
+        info!(
+            "{} {} stream closed after {}ms (TTFB {}ms, captured {} bytes{})",
+            request_data.method,
+            request_data.url,
+            total_ms,
+            ttfb_ms,
+            captured_len,
+            if truncated { ", truncated" } else { "" }
+        );
+
+        // Connection: close was sent for the chunked stream.
+        Ok(RequestOutcome::Aborted)
+    }
+
+    /// Copy non-hop-by-hop response headers from a `reqwest::Response`.
+    fn extract_response_headers(
+        raw_headers: &reqwest::header::HeaderMap,
+    ) -> std::collections::HashMap<String, String> {
+        let mut headers = std::collections::HashMap::new();
+        for (name, value) in raw_headers {
+            let name_lower = name.as_str().to_lowercase();
+            if !matches!(
+                name_lower.as_str(),
+                "transfer-encoding" | "content-length" | "connection" | "keep-alive"
+            ) {
+                headers.insert(
+                    name.as_str().to_string(),
+                    value.to_str().unwrap_or("").to_string(),
+                );
+            }
+        }
+        headers
+    }
+
+    /// Send an upstream request and wait for the response headers (120s timeout).
+    async fn send_upstream_request(
         &self,
         request_data: &RequestData,
-    ) -> crate::Result<ResponseData> {
-        // Use the shared, pooled HTTP client from the engine. This reuses
-        // TCP/TLS connections across requests (connection pooling), enables
-        // HTTP/2 multiplexing, and TLS session resumption — all critical for
-        // compatibility with servers that rate-limit or reject clients that
-        // open a new connection for every request.
-        //
-        // The client is configured with:
-        // - No redirects (proxy returns 3xx to client)
-        // - No system proxy (avoid feedback loop)
-        // - No auto-decompression (we store raw compressed body + Content-Encoding)
-        // - 120s timeout, 90s idle pool timeout, 20 idle conns per host
+    ) -> crate::Result<reqwest::Response> {
         let client = &self.http_client;
 
         // Build the reqwest request from RequestData
@@ -1071,16 +1426,6 @@ impl<'a> Pipeline<'a> {
 
         let mut req_builder = client.request(method, &request_data.url);
 
-        // Copy headers, skipping hop-by-hop headers that are forbidden in
-        // both HTTP/1.1 and HTTP/2.  HTTP/2 (RFC 7540 §8.1.2.2) forbids
-        // connection-specific headers: Connection, Keep-Alive, Proxy-Connection,
-        // Transfer-Encoding, Upgrade, TE (except "trailers"), and any header
-        // named in the Connection header's value.  We also strip:
-        // - `Host` — reqwest sets `:authority` from the URL; sending both
-        //   can cause HTTP/2 PROTOCOL_ERROR resets.
-        // We preserve `Accept-Encoding` so the upstream server decides
-        // whether to compress, and we preserve `Content-Encoding` in the
-        // response so the frontend can toggle decompression.
         for (key, value) in &request_data.headers {
             let key_lower = key.to_lowercase();
             if !matches!(
@@ -1105,52 +1450,47 @@ impl<'a> Pipeline<'a> {
             }
         }
 
-        // Add body if present
         if let Some(body) = &request_data.body {
             req_builder = req_builder.body(body.clone());
         }
 
-        // Send the request
-        let response = match req_builder.send().await {
-            Ok(r) => r,
-            Err(e) => {
-                // Log the full error chain for debugging upstream failures
+        match tokio::time::timeout(std::time::Duration::from_secs(120), req_builder.send()).await {
+            Ok(Ok(r)) => Ok(r),
+            Ok(Err(e)) => {
                 tracing::error!("Upstream request to {} failed: {:?}", request_data.url, e);
-                return Err(Error::Proxy(format!("Upstream request failed: {}", e)));
+                Err(Error::Proxy(format!("Upstream request failed: {}", e)))
             }
-        };
+            Err(_) => {
+                tracing::error!(
+                    "Upstream request to {} timed out waiting for headers",
+                    request_data.url
+                );
+                Err(Error::Proxy("Upstream request timed out".into()))
+            }
+        }
+    }
 
-        // Extract response data
+    /// Buffer a non-streaming upstream response body with a 120s timeout.
+    async fn read_upstream_response(
+        &self,
+        response: reqwest::Response,
+        http_version: Option<String>,
+    ) -> crate::Result<ResponseData> {
         let status_code = response.status().as_u16();
-        let response_headers = {
-            let mut headers = std::collections::HashMap::new();
-            for (name, value) in response.headers() {
-                // Skip hop-by-hop headers and content-length (we recompute
-                // it in build_response_bytes). We KEEP content-encoding so
-                // the frontend can toggle decompression and the client
-                // receives the original compressed response.
-                let name_lower = name.as_str().to_lowercase();
-                if !matches!(
-                    name_lower.as_str(),
-                    "transfer-encoding" | "content-length" | "connection" | "keep-alive"
-                ) {
-                    headers.insert(
-                        name.as_str().to_string(),
-                        value.to_str().unwrap_or("").to_string(),
-                    );
-                }
-            }
-            headers
-        };
-
+        let response_headers = Self::extract_response_headers(response.headers());
         let content_type = response_headers.get("content-type").cloned();
 
-        // Read the raw response body (not decompressed — reqwest
-        // auto-decompression is disabled).
-        let body_bytes = response
-            .bytes()
-            .await
-            .map_err(|e| Error::Proxy(format!("Failed to read response body: {}", e)))?;
+        let body_bytes =
+            match tokio::time::timeout(std::time::Duration::from_secs(120), response.bytes()).await
+            {
+                Ok(Ok(b)) => b,
+                Ok(Err(e)) => {
+                    return Err(Error::Proxy(format!("Failed to read response body: {}", e)));
+                }
+                Err(_) => {
+                    return Err(Error::Proxy("Timed out reading response body".into()));
+                }
+            };
 
         let body = if body_bytes.is_empty() {
             None
@@ -1167,8 +1507,17 @@ impl<'a> Pipeline<'a> {
             duration_ms: 0, // Set by caller
             // The response is delivered to the client over the same protocol
             // the request arrived on, so mirror the downstream HTTP version.
-            http_version: request_data.http_version.clone(),
+            http_version,
         })
+    }
+
+    pub async fn fetch_upstream_response(
+        &self,
+        request_data: &RequestData,
+    ) -> crate::Result<ResponseData> {
+        let response = self.send_upstream_request(request_data).await?;
+        self.read_upstream_response(response, request_data.http_version.clone())
+            .await
     }
 
     /// Write a [`ResponseData`] to the client stream as HTTP/1.1.
@@ -1189,6 +1538,10 @@ impl<'a> Pipeline<'a> {
             .write_all(&response_bytes)
             .await
             .map_err(|e| Error::Proxy(format!("Failed to write response to client: {}", e)))?;
+        client_stream
+            .flush()
+            .await
+            .map_err(|e| Error::Proxy(format!("Failed to flush response to client: {}", e)))?;
         Ok(())
     }
 
@@ -1217,28 +1570,43 @@ impl<'a> Pipeline<'a> {
 
     /// Build HTTP response bytes from ResponseData
     pub fn build_response_bytes(&self, response: &ResponseData) -> Vec<u8> {
-        let mut bytes = format!(
-            "HTTP/1.1 {} {}\r\n",
-            response.status_code,
-            response.status_message.as_deref().unwrap_or("OK")
-        )
-        .into_bytes();
+        let reason = response
+            .status_message
+            .as_deref()
+            .or_else(|| {
+                http::StatusCode::from_u16(response.status_code)
+                    .ok()
+                    .and_then(|s| s.canonical_reason())
+            })
+            .unwrap_or("OK");
+        let mut bytes = format!("HTTP/1.1 {} {}\r\n", response.status_code, reason).into_bytes();
 
-        // Add headers
+        // Add headers (skip any pre-existing Content-Length so we never emit
+        // duplicate framing headers when mocks/scripts override the body).
         for (key, value) in &response.headers {
-            bytes.extend(format!("{}: {}\r\n", key, value).as_bytes());
+            if !key.eq_ignore_ascii_case("content-length") {
+                bytes.extend(format!("{}: {}\r\n", key, value).as_bytes());
+            }
         }
 
-        // Add content-length if body exists
-        if let Some(ref body) = response.body {
-            bytes.extend(format!("Content-Length: {}\r\n", body.len()).as_bytes());
+        // RFC 9112 §6.3: always emit Content-Length (including `Content-Length: 0`
+        // for empty-body responses like CORS `OPTIONS 200 OK`) except for status
+        // codes that forbid a message body (1xx, 204, 304). Without it, browsers
+        // stall waiting for TCP EOF before sending the follow-up request.
+        let forbids_body =
+            (100..200).contains(&response.status_code) || matches!(response.status_code, 204 | 304);
+        if !forbids_body {
+            let len = response.body.as_ref().map_or(0, |b| b.len());
+            bytes.extend(format!("Content-Length: {}\r\n", len).as_bytes());
         }
 
         bytes.extend(b"\r\n");
 
         // Add body
-        if let Some(ref body) = response.body {
-            bytes.extend(body);
+        if !forbids_body {
+            if let Some(ref body) = response.body {
+                bytes.extend(body);
+            }
         }
 
         bytes
