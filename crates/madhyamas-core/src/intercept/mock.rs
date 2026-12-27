@@ -430,7 +430,25 @@ impl MockResponse {
         } else if let Some(b64) = &self.body_base64 {
             base64::Engine::decode(&base64::engine::general_purpose::STANDARD, b64).ok()
         } else if let Some(path) = &self.body_file {
-            std::fs::read(path).ok()
+            // Confine body_file reads to the Madhyamas data directory to
+            // prevent arbitrary local file disclosure (LFI) via mock rules.
+            let allowed_root = crate::config::get_data_dir();
+            if let (Ok(canon_root), Ok(canon_target)) = (
+                std::fs::canonicalize(&allowed_root),
+                std::fs::canonicalize(path),
+            ) {
+                if canon_target.starts_with(&canon_root) && canon_target.is_file() {
+                    std::fs::read(&canon_target).ok()
+                } else {
+                    tracing::warn!(
+                        "Blocked mock body_file read outside data directory: {}",
+                        path
+                    );
+                    None
+                }
+            } else {
+                None
+            }
         } else {
             None
         }
@@ -480,95 +498,85 @@ impl MockResponse {
 pub struct TemplateEngine;
 
 impl TemplateEngine {
-    /// Process template variables in a string
+    /// Process template variables in a single pass so untrusted request values
+    /// substituted for one placeholder are never re-scanned as template syntax.
     pub fn process(template: &str, request: &RequestData) -> String {
-        let mut result = template.to_string();
-
-        // Built-in variables
-        result = result.replace("{{timestamp}}", &Utc::now().timestamp().to_string());
-        result = result.replace(
-            "{{timestamp_ms}}",
-            &Utc::now().timestamp_millis().to_string(),
-        );
-        result = result.replace("{{uuid}}", &Uuid::new_v4().to_string());
-        result = result.replace("{{date}}", &Utc::now().format("%Y-%m-%d").to_string());
-        result = result.replace("{{time}}", &Utc::now().format("%H:%M:%S").to_string());
-        result = result.replace(
-            "{{datetime}}",
-            &Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
-        );
-
-        // Random values
+        let token_re =
+            regex_cache::cached_regex(r"\{\{([^}]+)\}\}").expect("hardcoded template token regex");
+        let parsed_url = url::Url::parse(&request.url).ok();
+        let parsed_json = request
+            .body
+            .as_ref()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(b).ok());
         let mut rng = rand::rng();
-        result = result.replace("{{random_int}}", &rng.random_range(0..1000000).to_string());
-        result = result.replace(
-            "{{random_float}}",
-            &format!("{:.2}", rng.random_range(0.0..1.0)),
-        );
 
-        // Request properties
-        result = result.replace("{{request.method}}", &request.method.to_string());
-        result = result.replace("{{request.url}}", &request.url);
-        if let Ok(url) = url::Url::parse(&request.url) {
-            result = result.replace("{{request.path}}", url.path());
-            result = result.replace("{{request.host}}", url.host_str().unwrap_or(""));
-            result = result.replace("{{request.query}}", url.query().unwrap_or(""));
-        }
-
-        // Request headers: {{request.headers.X-Custom}}
-        let header_re = regex_cache::cached_regex(r"\{\{request\.headers\.([^}]+)\}\}")
-            .expect("hardcoded header template regex");
-        result = header_re
-            .replace_all(&result, |caps: &regex::Captures| {
-                let header_name = &caps[1];
-                request
-                    .headers
-                    .iter()
-                    .find(|(k, _)| k.eq_ignore_ascii_case(header_name))
-                    .map(|(_, v)| v.clone())
-                    .unwrap_or_default()
+        token_re
+            .replace_all(template, |caps: &regex::Captures| {
+                let key = caps[1].trim();
+                match key {
+                    "timestamp" => Utc::now().timestamp().to_string(),
+                    "timestamp_ms" => Utc::now().timestamp_millis().to_string(),
+                    "uuid" => Uuid::new_v4().to_string(),
+                    "date" => Utc::now().format("%Y-%m-%d").to_string(),
+                    "time" => Utc::now().format("%H:%M:%S").to_string(),
+                    "datetime" => Utc::now().format("%Y-%m-%dT%H:%M:%SZ").to_string(),
+                    "random_int" => rng.random_range(0..1000000).to_string(),
+                    "random_float" => format!("{:.2}", rng.random_range(0.0..1.0)),
+                    "request.method" => request.method.to_string(),
+                    "request.url" => request.url.clone(),
+                    "request.path" => parsed_url
+                        .as_ref()
+                        .map(|u| u.path().to_string())
+                        .unwrap_or_default(),
+                    "request.host" => parsed_url
+                        .as_ref()
+                        .and_then(|u| u.host_str())
+                        .unwrap_or("")
+                        .to_string(),
+                    "request.query" => parsed_url
+                        .as_ref()
+                        .and_then(|u| u.query())
+                        .unwrap_or("")
+                        .to_string(),
+                    _ if key.starts_with("request.headers.") => {
+                        let header_name = &key["request.headers.".len()..];
+                        request
+                            .headers
+                            .iter()
+                            .find(|(k, _)| k.eq_ignore_ascii_case(header_name))
+                            .map(|(_, v)| v.clone())
+                            .unwrap_or_default()
+                    }
+                    _ if key.starts_with("request.query.") => {
+                        let param_name = &key["request.query.".len()..];
+                        parsed_url
+                            .as_ref()
+                            .and_then(|u| {
+                                u.query_pairs()
+                                    .find(|(k, _)| k == param_name)
+                                    .map(|(_, v)| v.to_string())
+                            })
+                            .unwrap_or_default()
+                    }
+                    _ if key.starts_with("request.body.") => {
+                        let field_path = format!("$.{}", &key["request.body.".len()..]);
+                        parsed_json
+                            .as_ref()
+                            .and_then(|json| match jsonpath_lib::select(json, &field_path) {
+                                Ok(values) if !values.is_empty() => Some(
+                                    values[0]
+                                        .as_str()
+                                        .map(|s| s.to_string())
+                                        .unwrap_or_else(|| values[0].to_string()),
+                                ),
+                                _ => None,
+                            })
+                            .unwrap_or_default()
+                    }
+                    _ => caps[0].to_string(),
+                }
             })
-            .to_string();
-
-        // Query parameters: {{request.query.param_name}}
-        let query_re = regex_cache::cached_regex(r"\{\{request\.query\.([^}]+)\}\}")
-            .expect("hardcoded query template regex");
-        if let Ok(url) = url::Url::parse(&request.url) {
-            result = query_re
-                .replace_all(&result, |caps: &regex::Captures| {
-                    let param_name = &caps[1];
-                    url.query_pairs()
-                        .find(|(k, _)| k == param_name)
-                        .map(|(_, v)| v.to_string())
-                        .unwrap_or_default()
-                })
-                .to_string();
-        }
-
-        // JSON body paths: {{request.body.path.to.value}}
-        let body_re = regex_cache::cached_regex(r"\{\{request\.body\.([^}]+)\}\}")
-            .expect("hardcoded body template regex");
-        if let Some(body) = &request.body {
-            if let Ok(json) = serde_json::from_slice::<serde_json::Value>(body) {
-                result = body_re
-                    .replace_all(&result, |caps: &regex::Captures| {
-                        let path = format!("$.{}", &caps[1]);
-                        match jsonpath_lib::select(&json, &path) {
-                            Ok(values) if !values.is_empty() => {
-                                if let Some(s) = values[0].as_str() {
-                                    s.to_string()
-                                } else {
-                                    values[0].to_string()
-                                }
-                            }
-                            _ => String::new(),
-                        }
-                    })
-                    .to_string();
-            }
-        }
-
-        result
+            .into_owned()
     }
 }
 
@@ -913,6 +921,17 @@ impl MockManager {
         request: &RequestData,
         device_id: Option<&str>,
     ) -> Option<MockRule> {
+        // Snapshot disabled collection IDs BEFORE locking `self.rules` so
+        // lock order never inverts with `delete_collection` (which locks
+        // `self.collections` then `self.rules`), avoiding an AB-BA deadlock.
+        let disabled_collections: std::collections::HashSet<String> = self
+            .collections
+            .read()
+            .iter()
+            .filter(|c| !c.enabled)
+            .map(|c| c.id.clone())
+            .collect();
+
         let mut rules = self.rules.write();
 
         // Filter enabled, non-expired rules that match
@@ -923,11 +942,8 @@ impl MockManager {
             .filter(|r| {
                 // Check if collection is enabled
                 if let Some(collection_id) = &r.collection_id {
-                    let collections = self.collections.read();
-                    if let Some(collection) = collections.iter().find(|c| c.id == *collection_id) {
-                        if !collection.enabled {
-                            return false;
-                        }
+                    if disabled_collections.contains(collection_id) {
+                        return false;
                     }
                 }
                 r.condition.matches_request(
@@ -951,26 +967,49 @@ impl MockManager {
 
     /// Get the response for a matched rule (handles sequences, conditionals, probabilistic)
     pub fn get_response_for_rule(&self, rule: &MockRule, request: &RequestData) -> MockResponse {
+        self.select_response_for_rule(rule, request, true)
+    }
+
+    /// Side-effect-free response selection for previews/tests (does not
+    /// advance live sequence indices).
+    fn select_response_for_rule(
+        &self,
+        rule: &MockRule,
+        request: &RequestData,
+        advance_sequence: bool,
+    ) -> MockResponse {
         match &rule.response_config {
             ResponseConfig::Single { response } => response.process_template(request),
             ResponseConfig::Sequence {
                 responses, cycle, ..
             } => {
-                let mut indices = self.sequence_indices.write();
-                let index = indices.entry(rule.id.clone()).or_insert(0);
-                let response = responses.get(*index).cloned().unwrap_or_default();
-
-                // Advance index
-                *index += 1;
-                if *index >= responses.len() {
-                    if *cycle {
-                        *index = 0;
-                    } else {
-                        *index = responses.len() - 1;
-                    }
+                if responses.is_empty() {
+                    return MockResponse::default();
                 }
-
-                response.process_template(request)
+                let index = if advance_sequence {
+                    let mut indices = self.sequence_indices.write();
+                    let entry = indices.entry(rule.id.clone()).or_insert(0);
+                    let current = (*entry).min(responses.len() - 1);
+                    let next = current + 1;
+                    *entry = if next >= responses.len() {
+                        if *cycle {
+                            0
+                        } else {
+                            responses.len() - 1
+                        }
+                    } else {
+                        next
+                    };
+                    current
+                } else {
+                    self.sequence_indices
+                        .read()
+                        .get(&rule.id)
+                        .copied()
+                        .unwrap_or(0)
+                        .min(responses.len() - 1)
+                };
+                responses[index].process_template(request)
             }
             ResponseConfig::Conditional {
                 conditions,
@@ -1543,7 +1582,7 @@ impl MockManager {
         );
 
         if matches {
-            let response = self.get_response_for_rule(rule, request);
+            let response = self.select_response_for_rule(rule, request, false);
             Some(MockTestResult {
                 matches: true,
                 response: Some(response),
@@ -1581,7 +1620,7 @@ impl MockManager {
         }
 
         let selected = matching.iter().min_by_key(|r| r.priority)?;
-        let response = self.get_response_for_rule(selected, request);
+        let response = self.select_response_for_rule(selected, request, false);
 
         Some(MockPreviewResult {
             matched_rule_id: selected.id.clone(),

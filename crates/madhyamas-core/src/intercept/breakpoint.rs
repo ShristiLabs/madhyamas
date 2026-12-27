@@ -267,10 +267,16 @@ impl BreakpointManager {
             paused_map.insert(paused_id.clone(), state);
         }
 
-        // Wait for decision
-        match rx.await {
-            Ok(decision) => decision,
-            Err(_) => BreakpointDecision::Continue, // Default to continue if channel closed
+        // Wait for decision with a bounded timeout so abandoned breakpoints
+        // never leak paused entries or hang connections indefinitely.
+        const DEFAULT_PAUSE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(300);
+        match tokio::time::timeout(DEFAULT_PAUSE_TIMEOUT, rx).await {
+            Ok(Ok(decision)) => decision,
+            Ok(Err(_)) => BreakpointDecision::Continue, // Channel closed
+            Err(_) => {
+                self.paused.write().remove(&paused_id);
+                BreakpointDecision::Continue
+            }
         }
     }
 

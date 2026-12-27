@@ -243,12 +243,12 @@ export function TrafficView({ deviceFilter, onClearDeviceFilter }: TrafficViewPr
   }, [filteredTraffic, selectedIds.size])
 
   const handleExportHar = useCallback(
-    async (exportAll: boolean) => {
+    async (exportAll: boolean, overrideIds?: string[]) => {
       try {
         let path = "/export/har"
-        if (!exportAll && selectedIds.size > 0) {
-          const ids = Array.from(selectedIds).join(",")
-          path = `/export/har?ids=${encodeURIComponent(ids)}`
+        const idsToExport = overrideIds ?? Array.from(selectedIds)
+        if (!exportAll && idsToExport.length > 0) {
+          path = `/export/har?ids=${encodeURIComponent(idsToExport.join(","))}`
         }
         const har = await apiGet<unknown>(path)
         const blob = new Blob([JSON.stringify(har, null, 2)], { type: "application/json" })
@@ -413,14 +413,15 @@ export function TrafficView({ deviceFilter, onClearDeviceFilter }: TrafficViewPr
       try {
         const entry = await apiGet<TrafficEntry>(`/traffic/${id}`)
         const req = entry.request
-        const parts = [`curl -X ${req.method}`]
+        const esc = (s: string) => s.replace(/'/g, "'\\''")
+        const parts = [`curl -X '${esc(req.method)}'`]
         for (const [k, v] of Object.entries(req.headers || {})) {
-          parts.push(`-H '${k}: ${v}'`)
+          parts.push(`-H '${esc(k)}: ${esc(v)}'`)
         }
         if (req.body) {
-          parts.push(`-d '${req.body.replace(/'/g, "'\\''")}'`)
+          parts.push(`-d '${esc(req.body)}'`)
         }
-        parts.push(`'${req.url}'`)
+        parts.push(`'${esc(req.url)}'`)
         await navigator.clipboard.writeText(parts.join(" \\\n  "))
         toast({ title: "Copied", description: "cURL command copied to clipboard." })
       } catch (e) {
@@ -432,17 +433,9 @@ export function TrafficView({ deviceFilter, onClearDeviceFilter }: TrafficViewPr
 
   const handleExportSingleHar = useCallback(
     (id: string) => {
-      // Temporarily select just this entry, then export
-      const prevIds = selectedIds
-      setSelectedIds(new Set([id]))
-      // Use setTimeout to let the state update flush before export reads it
-      setTimeout(() => {
-        handleExportHar(false)
-        // Restore previous selection
-        setSelectedIds(prevIds)
-      }, 0)
+      void handleExportHar(false, [id])
     },
-    [handleExportHar, selectedIds],
+    [handleExportHar],
   )
 
   return (

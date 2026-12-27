@@ -73,7 +73,7 @@ sha2 = { workspace = true, optional = true }
 # substitution must exist even when plugins/scripting features are off).
 aes-gcm.workspace = true
 # WASM plugin runtime (sandboxed plugin code execution)
-wasmtime = { version = "47", optional = true, default-features = false, features = [
+wasmtime = { version = "52", optional = true, default-features = false, features = [
     "cranelift",
     "runtime",
     "parallel-compilation",
@@ -91,7 +91,7 @@ ed25519-dalek = { version = "2", default-features = false, features = [
 # OS RNG for Ed25519 key generation
 rand_core = { version = "0.6", default-features = false, features = ["std"] }
 # Plugin package (de)compression for install/uninstall
-zip = { version = "2", default-features = false, features = ["deflate"] }
+zip = { version = "9", default-features = false, features = ["deflate"] }
 # Temp dirs for install extraction (also used in tests)
 tempfile = { workspace = true }
 

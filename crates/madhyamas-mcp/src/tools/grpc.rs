@@ -66,9 +66,9 @@ pub(super) async fn get_grpc_frames(
     api_url: &str,
     filter: Option<&str>,
 ) -> Result<Value, McpError> {
-    let mut url = format!("{}/api/grpc/frames", api_url);
+    let mut url = format!("{}/api/grpc/frames", api_url.trim_end_matches('/'));
     if let Some(f) = filter {
-        url.push_str(&format!("?filter={}", f));
+        url.push_str(&format!("?filter={}", urlencoding::encode(f)));
     }
 
     let response = client

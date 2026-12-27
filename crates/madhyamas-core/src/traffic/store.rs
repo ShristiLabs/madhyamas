@@ -956,7 +956,10 @@ impl TrafficStore {
         if self.is_host_ignored(&entry.request.host) {
             return Ok(());
         }
-        let headers = serde_json::to_string(&entry.request.headers).unwrap_or_default();
+        let headers = crate::traffic::serialize_headers_for_storage(
+            &entry.request.headers,
+            &entry.request.raw_headers,
+        );
         // Only store the request body if capture_request_bodies is enabled.
         let body = if self.capture_request_bodies.load(Ordering::Relaxed) {
             self.clamp_body(&entry.request.body)
@@ -1032,7 +1035,8 @@ impl TrafficStore {
         if !self.capture_enabled.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let headers = serde_json::to_string(&response.headers).unwrap_or_default();
+        let headers =
+            crate::traffic::serialize_headers_for_storage(&response.headers, &response.raw_headers);
         // Only store the response body if capture_response_bodies is enabled.
         let body = if self.capture_response_bodies.load(Ordering::Relaxed) {
             self.clamp_body(&response.body)
@@ -1341,23 +1345,55 @@ impl TrafficStore {
                             "method": entry.request.method.to_string(),
                             "url": entry.request.url,
                             "httpVersion": entry.request.http_version_label(),
-                            "headers": entry.request.headers.iter().map(|(k, v)| {
+                            "headers": entry.request.header_pairs().into_iter().map(|(k, v)| {
                                 serde_json::json!({"name": k, "value": v})
                             }).collect::<Vec<_>>(),
                             "bodySize": entry.request.body.as_ref().map(|b| b.len()).unwrap_or(0),
+                            "postData": entry.request.body.as_ref().filter(|b| !b.is_empty()).map(|b| {
+                                let mime = entry.request.content_type.clone().unwrap_or_default();
+                                match std::str::from_utf8(b) {
+                                    Ok(text) => serde_json::json!({
+                                        "mimeType": mime,
+                                        "text": text,
+                                    }),
+                                    Err(_) => {
+                                        use base64::Engine;
+                                        serde_json::json!({
+                                            "mimeType": mime,
+                                            "text": base64::engine::general_purpose::STANDARD.encode(b),
+                                            "encoding": "base64",
+                                        })
+                                    }
+                                }
+                            }),
                         },
                         "response": entry.response.as_ref().map(|resp| {
+                            let mut content = serde_json::json!({
+                                "size": resp.body.as_ref().map(|b| b.len()).unwrap_or(0),
+                                "mimeType": resp.content_type.clone().unwrap_or_default(),
+                            });
+                            if let Some(body) = resp.body.as_ref().filter(|b| !b.is_empty()) {
+                                match std::str::from_utf8(body) {
+                                    Ok(text) => {
+                                        content["text"] = serde_json::json!(text);
+                                    }
+                                    Err(_) => {
+                                        use base64::Engine;
+                                        content["text"] = serde_json::json!(
+                                            base64::engine::general_purpose::STANDARD.encode(body)
+                                        );
+                                        content["encoding"] = serde_json::json!("base64");
+                                    }
+                                }
+                            }
                             serde_json::json!({
                                 "status": resp.status_code,
                                 "statusText": resp.status_message.clone().unwrap_or_default(),
                                 "httpVersion": resp.http_version_label(),
-                                "headers": resp.headers.iter().map(|(k, v)| {
+                                "headers": resp.header_pairs().into_iter().map(|(k, v)| {
                                     serde_json::json!({"name": k, "value": v})
                                 }).collect::<Vec<_>>(),
-                                "content": {
-                                    "size": resp.body.as_ref().map(|b| b.len()).unwrap_or(0),
-                                    "mimeType": resp.content_type.clone().unwrap_or_default(),
-                                }
+                                "content": content,
                             })
                         }).unwrap_or(serde_json::json!(null)),
                         "time": entry.response.as_ref().map(|r| r.duration_ms).unwrap_or(0),
@@ -1860,7 +1896,7 @@ struct TrafficRow {
 
 /// Convert a [`TrafficRow`] into a [`TrafficEntry`].
 fn row_to_entry(row: TrafficRow) -> TrafficEntry {
-    let headers: HashMap<String, String> = serde_json::from_str(&row.headers).unwrap_or_default();
+    let (headers, raw_headers) = crate::traffic::deserialize_headers_from_storage(&row.headers);
 
     let request = RequestData {
         method: row
@@ -1871,16 +1907,17 @@ fn row_to_entry(row: TrafficRow) -> TrafficEntry {
         host: row.host,
         path: row.path,
         headers,
+        raw_headers,
         body: row.body,
         content_type: row.content_type,
         http_version: row.http_version,
     };
 
     let response = row.status_code.map(|code| {
-        let resp_headers: HashMap<String, String> = row
+        let (resp_headers, resp_raw_headers) = row
             .resp_headers
-            .as_ref()
-            .and_then(|h| serde_json::from_str(h).ok())
+            .as_deref()
+            .map(crate::traffic::deserialize_headers_from_storage)
             .unwrap_or_default();
 
         let timing = row
@@ -1892,6 +1929,7 @@ fn row_to_entry(row: TrafficRow) -> TrafficEntry {
             status_code: code as u16,
             status_message: row.status_message,
             headers: resp_headers,
+            raw_headers: resp_raw_headers,
             body: row.resp_body,
             content_type: row.resp_content_type,
             duration_ms: row.duration_ms.unwrap_or(0) as u64,
@@ -2013,6 +2051,7 @@ pub(crate) fn convert_har_entry(
         host,
         path,
         headers,
+        raw_headers: Vec::new(),
         body,
         content_type,
         http_version,
@@ -2049,6 +2088,7 @@ pub(crate) fn convert_har_entry(
                 status_code,
                 status_message,
                 headers: resp_headers,
+                raw_headers: Vec::new(),
                 body: resp_body,
                 content_type: resp_content_type,
                 duration_ms,
@@ -2243,6 +2283,7 @@ mod recording_limits_tests {
             host: host.to_string(),
             path: path.to_string(),
             headers: HashMap::new(),
+            raw_headers: Vec::new(),
             body,
             content_type: None,
             http_version: Some("HTTP/1.1".to_string()),

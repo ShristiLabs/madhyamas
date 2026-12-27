@@ -18,7 +18,7 @@ pub use postgres::PostgresEnterpriseStore;
 pub use sqlite::SqliteEnterpriseStore;
 pub use types::{
     AgentKeyRecord, ApiKeyRecord, AuditEventRecord, AuditStats, AuthSession, DeviceKeyRecord,
-    DeviceRecord, EnrollmentTokenRecord, UserRecord, UserUpdate,
+    DeviceRecord, EnrollmentTokenRecord, OnboardingStateRecord, UserRecord, UserUpdate,
 };
 
 use async_trait::async_trait;
@@ -64,6 +64,7 @@ pub trait EnterpriseStore: Send + Sync {
 
     async fn create_api_key(&self, key: &ApiKeyRecord) -> Result<()>;
     async fn get_api_key_by_hash(&self, hash: &str) -> Result<Option<ApiKeyRecord>>;
+    async fn get_api_key_by_id(&self, id: &str) -> Result<Option<ApiKeyRecord>>;
     async fn list_api_keys(&self, user_id: &str) -> Result<Vec<ApiKeyRecord>>;
     async fn revoke_api_key(&self, id: &str) -> Result<()>;
     async fn update_api_key_last_used(&self, id: &str) -> Result<()>;
@@ -138,6 +139,7 @@ pub trait EnterpriseStore: Send + Sync {
     async fn create_session(&self, session: &AuthSession) -> Result<()>;
     async fn get_session(&self, id: &str) -> Result<Option<AuthSession>>;
     async fn revoke_session(&self, id: &str) -> Result<()>;
+    async fn revoke_user_sessions(&self, user_id: &str) -> Result<()>;
     async fn cleanup_expired_sessions(&self) -> Result<()>;
     /// Update the `last_activity` timestamp of a session to the current time.
     /// Used by the auth middleware to track idle timeout (Phase 4b.8).
@@ -160,4 +162,13 @@ pub trait EnterpriseStore: Send + Sync {
     async fn delete_secret(&self, name: &str) -> Result<bool>;
     /// List all secrets as (name, nonce, ciphertext) triples (still sealed).
     async fn list_secrets(&self) -> Result<Vec<(String, String, String)>>;
+
+    /// Load a user's persisted onboarding progress (returns default if unset).
+    async fn get_onboarding_state(&self, user_id: &str) -> Result<OnboardingStateRecord>;
+    /// Persist a user's onboarding progress (create or overwrite).
+    async fn save_onboarding_state(
+        &self,
+        user_id: &str,
+        state: &OnboardingStateRecord,
+    ) -> Result<()>;
 }

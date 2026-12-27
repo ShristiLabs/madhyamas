@@ -35,7 +35,8 @@ impl McpTool for GetCertInfoTool {
         api_url: &str,
         _arguments: &Value,
     ) -> Result<Vec<ContentBlock>, McpError> {
-        let url = format!("{}/api/cert/ca", api_url);
+        let base = api_url.trim_end_matches('/');
+        let url = format!("{}/api/cert/ca", base);
         let resp = client
             .get(&url)
             .send()
@@ -48,19 +49,22 @@ impl McpTool for GetCertInfoTool {
             return Err(McpError::Http(format!("HTTP {}: {}", status, body)));
         }
 
-        let cert: Value = resp
-            .json()
+        // GET /api/cert/ca returns raw PEM text (not JSON).
+        let pem = resp
+            .text()
             .await
             .map_err(|e| McpError::Parse(e.to_string()))?;
+        let preview = if pem.len() > 200 {
+            let cut: String = pem.chars().take(200).collect();
+            format!("{cut}...")
+        } else {
+            pem
+        };
 
         Ok(vec![ContentBlock::Text {
             text: format!(
-                "CA Certificate:\n  Subject: {}\n  Issuer: {}\n  Valid: {} to {}\n  Download: {}/api/cert/ca\n",
-                cert.get("subject").and_then(|v| v.as_str()).unwrap_or("?"),
-                cert.get("issuer").and_then(|v| v.as_str()).unwrap_or("?"),
-                cert.get("not_before").and_then(|v| v.as_str()).unwrap_or("?"),
-                cert.get("not_after").and_then(|v| v.as_str()).unwrap_or("?"),
-                api_url,
+                "CA Certificate (PEM):\n  Download: {}/api/cert/ca\n  Format: X.509 PEM\n\n{}",
+                base, preview
             ),
         }])
     }

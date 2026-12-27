@@ -596,30 +596,79 @@ pub fn create_router(
     // Rate limiting is opt-in. When enabled, apply the governor layer with
     // the configured requests-per-second and burst size.
     if rate_limit.enabled {
-        tracing::info!(
-            "API rate limiting enabled: {} req/s, burst {}",
-            rate_limit.requests_per_second,
-            rate_limit.burst_size
-        );
-        router = router.layer(tower_governor::GovernorLayer::new(
-            tower_governor::governor::GovernorConfigBuilder::default()
-                .const_per_second(rate_limit.requests_per_second as u64)
-                .burst_size(rate_limit.burst_size)
-                .finish()
-                .unwrap(),
-        ));
+        let rps = rate_limit.requests_per_second.max(1);
+        let burst = rate_limit.burst_size.max(1);
+        tracing::info!("API rate limiting enabled: {} req/s, burst {}", rps, burst);
+        if let Some(conf) = tower_governor::governor::GovernorConfigBuilder::default()
+            .const_per_second(rps as u64)
+            .burst_size(burst)
+            .finish()
+        {
+            router = router.layer(tower_governor::GovernorLayer::new(conf));
+        } else {
+            tracing::warn!("Invalid rate limit config (rps={rps}, burst={burst}); skipping layer");
+        }
     } else {
         tracing::debug!("API rate limiting disabled (default)");
     }
 
-    // Log only method, URI, and status — exclude headers and body to
-    // avoid leaking sensitive data (cookies, auth headers) into logs.
+    // Enforce IP allowlist on the API listener as well as the proxy listener.
+    // Loopback is always permitted by AccessControlList::is_allowed. When
+    // ConnectInfo is absent (e.g. unit tests via tower::ServiceExt::oneshot),
+    // skip the check.
+    let acl_state = Arc::clone(&state);
+    router = router.layer(axum::middleware::from_fn(
+        move |request: axum::http::Request<axum::body::Body>, next: axum::middleware::Next| {
+            let state = Arc::clone(&acl_state);
+            async move {
+                if let (Some(connect_info), Some(proxy_config)) = (
+                    request
+                        .extensions()
+                        .get::<axum::extract::ConnectInfo<std::net::SocketAddr>>(),
+                    state.proxy_config.as_ref(),
+                ) {
+                    let (enabled, acl_res) = {
+                        let cfg = proxy_config.read();
+                        (cfg.access_control_enabled(), cfg.access_control_list())
+                    };
+                    if enabled {
+                        match acl_res {
+                            Ok(acl) if !acl.is_allowed(connect_info.0.ip()) => {
+                                tracing::warn!(
+                                    "API access denied by IP allowlist: {}",
+                                    connect_info.0.ip()
+                                );
+                                return (
+                                    StatusCode::FORBIDDEN,
+                                    "Forbidden: client IP is not in allowed_ips",
+                                )
+                                    .into_response();
+                            }
+                            Err(e) => {
+                                tracing::error!("Invalid access control list: {e}");
+                                return (
+                                    StatusCode::FORBIDDEN,
+                                    "Forbidden: invalid access control configuration",
+                                )
+                                    .into_response();
+                            }
+                            Ok(_) => {}
+                        }
+                    }
+                }
+                next.run(request).await
+            }
+        },
+    ));
+
+    // Log only method, URI path (omitting query string so ?token= / ?api_key=
+    // are never leaked into logs), and status — exclude headers and body.
     router = router.layer(TraceLayer::new_for_http().make_span_with(
         |request: &axum::http::Request<_>| {
             tracing::info_span!(
                 "api",
                 method = %request.method(),
-                uri = %request.uri(),
+                path = %request.uri().path(),
             )
         },
     ));

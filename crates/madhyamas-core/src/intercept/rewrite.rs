@@ -207,40 +207,46 @@ impl RewriteManager {
     /// `device_id` is the connection's device attribution (issue #109);
     /// see [`crate::intercept::device_scope_applies`].
     pub fn rewrite_request(&self, request: &mut RequestData, device_id: Option<&str>) {
-        let mut rules = self.rules.write();
+        let actions: Vec<RewriteAction> = {
+            let mut rules = self.rules.write();
+            let mut indices: Vec<usize> = rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.enabled
+                        && matches!(
+                            r.direction,
+                            RewriteDirection::Request | RewriteDirection::Both
+                        )
+                        && super::device_scope_applies(r.device_id.as_deref(), device_id)
+                        && r.condition.matches_request(
+                            &request.url,
+                            &request.method.to_string(),
+                            &request.headers,
+                            request.body.as_deref(),
+                            request.content_type.as_deref(),
+                        )
+                })
+                .map(|(i, _)| i)
+                .collect();
+            indices.sort_by_key(|&i| rules[i].priority);
+            let mut collected = Vec::new();
+            for i in indices {
+                rules[i].hit_count += 1;
+                collected.extend(rules[i].rewrites.clone());
+            }
+            collected
+        };
 
-        for rule in rules.iter_mut() {
-            if !rule.enabled {
-                continue;
-            }
-            if rule.direction != RewriteDirection::Request
-                && rule.direction != RewriteDirection::Both
-            {
-                continue;
-            }
-            if !super::device_scope_applies(rule.device_id.as_deref(), device_id) {
-                continue;
-            }
-
-            if !rule.condition.matches_request(
-                &request.url,
-                &request.method.to_string(),
-                &request.headers,
-                request.body.as_deref(),
-                request.content_type.as_deref(),
-            ) {
-                continue;
-            }
-
-            rule.hit_count += 1;
-
-            for action in &rule.rewrites {
-                self.apply_request_action(request, action);
-            }
+        for action in &actions {
+            self.apply_request_action(request, action);
         }
     }
 
     /// Apply rewrite rules to a response.
+    ///
+    /// Collects matching actions under the lock and drops it before applying
+    /// them so disk I/O (`MapToFile`) never runs while holding `self.rules`.
     ///
     /// `device_id` is the connection's device attribution (issue #109);
     /// see [`crate::intercept::device_scope_applies`].
@@ -250,33 +256,33 @@ impl RewriteManager {
         response: &mut ResponseData,
         device_id: Option<&str>,
     ) {
-        let mut rules = self.rules.write();
+        let actions: Vec<RewriteAction> = {
+            let mut rules = self.rules.write();
+            let mut indices: Vec<usize> = rules
+                .iter()
+                .enumerate()
+                .filter(|(_, r)| {
+                    r.enabled
+                        && matches!(
+                            r.direction,
+                            RewriteDirection::Response | RewriteDirection::Both
+                        )
+                        && super::device_scope_applies(r.device_id.as_deref(), device_id)
+                        && r.condition.matches_response_with_request(request, response)
+                })
+                .map(|(i, _)| i)
+                .collect();
+            indices.sort_by_key(|&i| rules[i].priority);
+            let mut collected = Vec::new();
+            for i in indices {
+                rules[i].hit_count += 1;
+                collected.extend(rules[i].rewrites.clone());
+            }
+            collected
+        };
 
-        for rule in rules.iter_mut() {
-            if !rule.enabled {
-                continue;
-            }
-            if rule.direction != RewriteDirection::Response
-                && rule.direction != RewriteDirection::Both
-            {
-                continue;
-            }
-            if !super::device_scope_applies(rule.device_id.as_deref(), device_id) {
-                continue;
-            }
-
-            if !rule
-                .condition
-                .matches_response_with_request(request, response)
-            {
-                continue;
-            }
-
-            rule.hit_count += 1;
-
-            for action in &rule.rewrites {
-                self.apply_response_action(response, action);
-            }
+        for action in &actions {
+            self.apply_response_action(response, action);
         }
     }
 
@@ -302,22 +308,17 @@ impl RewriteManager {
                 }
             }
             RewriteAction::SetHeader { name, value } => {
-                request.headers.insert(name.clone(), value.clone());
+                set_header_ci(&mut request.headers, name, value);
             }
             RewriteAction::RemoveHeader { name } => {
-                request.headers.remove(name);
+                remove_header_ci(&mut request.headers, name);
             }
             RewriteAction::HeaderRewrite {
                 name,
                 pattern,
                 replacement,
             } => {
-                if let Some(value) = request.headers.get(name) {
-                    let new_value = regex_cache::replace_all(pattern, value, replacement);
-                    if new_value != *value {
-                        request.headers.insert(name.clone(), new_value);
-                    }
-                }
+                rewrite_header_ci(&mut request.headers, name, pattern, replacement);
             }
             RewriteAction::BodyRewrite {
                 pattern,
@@ -328,21 +329,16 @@ impl RewriteManager {
                         let new_body = regex_cache::replace_all(pattern, body_str, replacement);
                         if new_body != body_str {
                             request.body = Some(new_body.into_bytes());
+                            remove_header_ci(&mut request.headers, "content-length");
                         }
                     }
                 }
             }
             RewriteAction::QueryParam { name, value } => {
-                // Add or replace query param
-                let separator = if request.path.contains('?') { "&" } else { "?" };
-                // Remove existing param if present
-                let remove_pattern = format!(r"[?&]{}=[^&]*", regex::escape(name));
-                let cleaned = regex_cache::replace_all(&remove_pattern, &request.path, "");
-                request.path = format!("{}{}{}={}", cleaned, separator, name, value);
+                set_query_param(request, name, value);
             }
             RewriteAction::RemoveQueryParam { name } => {
-                let remove_pattern = format!(r"[?&]{}=[^&]*", regex::escape(name));
-                request.path = regex_cache::replace_all(&remove_pattern, &request.path, "");
+                remove_query_param(request, name);
             }
             RewriteAction::MapToFile { .. } => {
                 // Not applicable to requests
@@ -364,22 +360,17 @@ impl RewriteManager {
     fn apply_response_action(&self, response: &mut ResponseData, action: &RewriteAction) {
         match action {
             RewriteAction::SetHeader { name, value } => {
-                response.headers.insert(name.clone(), value.clone());
+                set_header_ci(&mut response.headers, name, value);
             }
             RewriteAction::RemoveHeader { name } => {
-                response.headers.remove(name);
+                remove_header_ci(&mut response.headers, name);
             }
             RewriteAction::HeaderRewrite {
                 name,
                 pattern,
                 replacement,
             } => {
-                if let Some(value) = response.headers.get(name) {
-                    let new_value = regex_cache::replace_all(pattern, value, replacement);
-                    if new_value != *value {
-                        response.headers.insert(name.clone(), new_value);
-                    }
-                }
+                rewrite_header_ci(&mut response.headers, name, pattern, replacement);
             }
             RewriteAction::BodyRewrite {
                 pattern,
@@ -419,8 +410,24 @@ impl RewriteManager {
                 }
             }
             RewriteAction::MapToFile { path } => {
-                if let Ok(content) = std::fs::read(path) {
-                    response.body = Some(content);
+                // Confine MapToFile reads to the Madhyamas data directory to
+                // prevent arbitrary local file disclosure (LFI) via rules.
+                let allowed_root = crate::config::get_data_dir();
+                if let (Ok(canon_root), Ok(canon_target)) = (
+                    std::fs::canonicalize(&allowed_root),
+                    std::fs::canonicalize(path),
+                ) {
+                    if canon_target.starts_with(&canon_root) && canon_target.is_file() {
+                        if let Ok(content) = std::fs::read(&canon_target) {
+                            response.body = Some(content);
+                            response.headers.retain(|k, _| {
+                                !k.eq_ignore_ascii_case("content-length")
+                                    && !k.eq_ignore_ascii_case("content-encoding")
+                            });
+                        }
+                    } else {
+                        tracing::warn!("Blocked MapToFile read outside data directory: {}", path);
+                    }
                 }
             }
             RewriteAction::UrlRewrite { .. }
@@ -648,5 +655,133 @@ impl RewriteTemplates {
                 },
             ],
         )
+    }
+}
+
+/// Set a header replacing any existing entry that matches case-insensitively
+/// (important for HTTP/2 lowercase header names).
+fn set_header_ci(headers: &mut std::collections::HashMap<String, String>, name: &str, value: &str) {
+    headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
+    headers.insert(name.to_string(), value.to_string());
+}
+
+/// Remove any header entry matching `name` case-insensitively.
+fn remove_header_ci(headers: &mut std::collections::HashMap<String, String>, name: &str) {
+    headers.retain(|k, _| !k.eq_ignore_ascii_case(name));
+}
+
+/// Rewrite a header value matching `name` case-insensitively.
+fn rewrite_header_ci(
+    headers: &mut std::collections::HashMap<String, String>,
+    name: &str,
+    pattern: &str,
+    replacement: &str,
+) {
+    let existing_key = headers
+        .keys()
+        .find(|k| k.eq_ignore_ascii_case(name))
+        .cloned();
+    if let Some(key) = existing_key {
+        if let Some(value) = headers.get(&key) {
+            let new_value = regex_cache::replace_all(pattern, value, replacement);
+            if new_value != *value {
+                headers.insert(key, new_value);
+            }
+        }
+    }
+}
+
+/// Set or replace a query parameter on both `request.url` and `request.path`
+/// using proper URL parsing so `?`/`&` separators and encoding stay valid.
+fn set_query_param(request: &mut RequestData, name: &str, value: &str) {
+    if let Ok(mut parsed) = url::Url::parse(&request.url) {
+        let mut pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != name)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        pairs.push((name.to_string(), value.to_string()));
+        {
+            let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in pairs {
+                qp.append_pair(&k, &v);
+            }
+        }
+        request.path = match parsed.query() {
+            Some(q) => format!("{}?{}", parsed.path(), q),
+            None => parsed.path().to_string(),
+        };
+        request.url = parsed.to_string();
+    } else {
+        let base = url::Url::parse("http://localhost")
+            .ok()
+            .and_then(|b| b.join(&request.path).ok());
+        if let Some(mut parsed) = base {
+            let mut pairs: Vec<(String, String)> = parsed
+                .query_pairs()
+                .filter(|(k, _)| k != name)
+                .map(|(k, v)| (k.into_owned(), v.into_owned()))
+                .collect();
+            pairs.push((name.to_string(), value.to_string()));
+            {
+                let mut qp = parsed.query_pairs_mut();
+                qp.clear();
+                for (k, v) in pairs {
+                    qp.append_pair(&k, &v);
+                }
+            }
+            request.path = match parsed.query() {
+                Some(q) => format!("{}?{}", parsed.path(), q),
+                None => parsed.path().to_string(),
+            };
+        }
+    }
+}
+
+/// Remove a query parameter from both `request.url` and `request.path`.
+fn remove_query_param(request: &mut RequestData, name: &str) {
+    if let Ok(mut parsed) = url::Url::parse(&request.url) {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != name)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if pairs.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in pairs {
+                qp.append_pair(&k, &v);
+            }
+        }
+        request.path = match parsed.query() {
+            Some(q) => format!("{}?{}", parsed.path(), q),
+            None => parsed.path().to_string(),
+        };
+        request.url = parsed.to_string();
+    } else if let Some(mut parsed) = url::Url::parse("http://localhost")
+        .ok()
+        .and_then(|b| b.join(&request.path).ok())
+    {
+        let pairs: Vec<(String, String)> = parsed
+            .query_pairs()
+            .filter(|(k, _)| k != name)
+            .map(|(k, v)| (k.into_owned(), v.into_owned()))
+            .collect();
+        if pairs.is_empty() {
+            parsed.set_query(None);
+        } else {
+            let mut qp = parsed.query_pairs_mut();
+            qp.clear();
+            for (k, v) in pairs {
+                qp.append_pair(&k, &v);
+            }
+        }
+        request.path = match parsed.query() {
+            Some(q) => format!("{}?{}", parsed.path(), q),
+            None => parsed.path().to_string(),
+        };
     }
 }

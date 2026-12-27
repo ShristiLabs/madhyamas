@@ -87,7 +87,7 @@ pub async fn get_traffic(
                 return Json(Vec::<madhyamas_core::TrafficEntry>::new()).into_response();
             }
         };
-    // Parse status code filter (e.g., "2xx", "4xx", "5xx")
+    // Parse status code filter (e.g., "2xx", "4xx", "5xx", or exact code like "401")
     let (status_min, status_max) = query
         .status_code
         .and_then(|s| match s.as_str() {
@@ -95,7 +95,7 @@ pub async fn get_traffic(
             "3xx" => Some((Some(300), Some(399))),
             "4xx" => Some((Some(400), Some(499))),
             "5xx" => Some((Some(500), Some(599))),
-            _ => None,
+            other => other.parse::<u16>().ok().map(|c| (Some(c), Some(c))),
         })
         .unwrap_or((None, None));
 
@@ -237,8 +237,89 @@ pub async fn get_traffic_entry(
     }
 }
 
-/// Clear all traffic for current session
-pub async fn clear_traffic(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+/// Optional query parameters for `POST /api/traffic/clear`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ClearTrafficQuery {
+    /// Comma-separated traffic entry IDs to delete. When omitted or empty,
+    /// clears all traffic in the current session.
+    pub ids: Option<String>,
+}
+
+/// Clear all traffic for current session, or delete only the specified IDs
+/// when `?ids=a,b,c` is provided.
+pub async fn clear_traffic(
+    State(state): State<Arc<AppState>>,
+    Query(query): Query<ClearTrafficQuery>,
+    device_scope: Option<Extension<DeviceScope>>,
+) -> impl IntoResponse {
+    if let Some(raw_ids) = query.ids.as_deref() {
+        let mut ids: Vec<String> = raw_ids
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned)
+            .collect();
+        if !ids.is_empty() {
+            if let Some(scope) = device_scope {
+                let mut allowed = Vec::with_capacity(ids.len());
+                for id in ids {
+                    if let Ok(Some(entry)) = state.traffic_store.get_by_id(&id).await {
+                        if entry.device_id.as_deref() == Some(scope.device_id.as_str()) {
+                            allowed.push(id);
+                        }
+                    }
+                }
+                ids = allowed;
+            }
+            if ids.is_empty() {
+                return StatusCode::NO_CONTENT.into_response();
+            }
+            return match state.traffic_store.delete_traffic(&ids).await {
+                Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: e.to_string(),
+                    }),
+                )
+                    .into_response(),
+            };
+        }
+    }
+
+    if let Some(scope) = device_scope {
+        let filter = TrafficFilter {
+            device_id: Some(scope.device_id.clone()),
+            include_bodies: Some(false),
+            ..Default::default()
+        };
+        return match state.traffic_store.get_traffic(&filter).await {
+            Ok(entries) => {
+                let ids: Vec<String> = entries.into_iter().map(|e| e.id).collect();
+                if ids.is_empty() {
+                    return StatusCode::NO_CONTENT.into_response();
+                }
+                match state.traffic_store.delete_traffic(&ids).await {
+                    Ok(()) => StatusCode::NO_CONTENT.into_response(),
+                    Err(e) => (
+                        StatusCode::INTERNAL_SERVER_ERROR,
+                        Json(ErrorResponse {
+                            error: e.to_string(),
+                        }),
+                    )
+                        .into_response(),
+                }
+            }
+            Err(e) => (
+                StatusCode::INTERNAL_SERVER_ERROR,
+                Json(ErrorResponse {
+                    error: e.to_string(),
+                }),
+            )
+                .into_response(),
+        };
+    }
+
     match state.traffic_store.clear_traffic().await {
         Ok(()) => StatusCode::NO_CONTENT.into_response(),
         Err(e) => (
@@ -442,18 +523,121 @@ pub async fn delete_session(
     }
 }
 
-/// Export session as HAR
+/// Optional query parameters for `GET /api/export/har`.
+#[derive(Debug, Default, Deserialize)]
+pub struct ExportHarQuery {
+    /// Optional comma-separated traffic entry IDs to include.
+    pub ids: Option<String>,
+}
+
+/// Export session (or selected `?ids=a,b,c`) as HAR
 pub async fn export_har(
     State(state): State<Arc<AppState>>,
+    Query(query): Query<ExportHarQuery>,
     device_scope: Option<Extension<DeviceScope>>,
 ) -> impl IntoResponse {
     // Data axis for agent keys (issue #108): HAR export is the bulk
     // exfiltration path — an agent key exports its parent device's
     // session, never the global current session.
-    let session_id = match device_scope {
+    let session_id = match &device_scope {
         Some(scope) => madhyamas_core::traffic::device_session_id(&scope.device_id),
         None => state.traffic_store.current_session_id(),
     };
+
+    if let Some(raw_ids) = query.ids.as_deref() {
+        let wanted: std::collections::HashSet<&str> = raw_ids
+            .split(',')
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .collect();
+        if !wanted.is_empty() {
+            return match state
+                .traffic_store
+                .get_traffic_by_session(&session_id)
+                .await
+            {
+                Ok(entries) => {
+                    let filtered: Vec<_> = entries
+                        .into_iter()
+                        .filter(|e| wanted.contains(e.id.as_str()))
+                        .collect();
+                    let mut har = serde_json::json!({
+                        "log": {
+                            "version": "1.2",
+                            "creator": { "name": "Madhyamas", "version": env!("CARGO_PKG_VERSION") },
+                            "entries": filtered.iter().map(|entry| {
+                                serde_json::json!({
+                                    "startedDateTime": entry.timestamp.to_rfc3339(),
+                                    "request": {
+                                        "method": entry.request.method.to_string(),
+                                        "url": entry.request.url,
+                                        "httpVersion": entry.request.http_version_label(),
+                                        "headers": entry.request.header_pairs().into_iter().map(|(k, v)| {
+                                            serde_json::json!({"name": k, "value": v})
+                                        }).collect::<Vec<_>>(),
+                                        "bodySize": entry.request.body.as_ref().map(|b| b.len()).unwrap_or(0),
+                                        "postData": entry.request.body.as_ref().filter(|b| !b.is_empty()).map(|b| {
+                                            let mime = entry.request.content_type.clone().unwrap_or_default();
+                                            match std::str::from_utf8(b) {
+                                                Ok(text) => serde_json::json!({ "mimeType": mime, "text": text }),
+                                                Err(_) => {
+                                                    use base64::Engine;
+                                                    serde_json::json!({
+                                                        "mimeType": mime,
+                                                        "text": base64::engine::general_purpose::STANDARD.encode(b),
+                                                        "encoding": "base64",
+                                                    })
+                                                }
+                                            }
+                                        }),
+                                    },
+                                    "response": entry.response.as_ref().map(|resp| {
+                                        let mut content = serde_json::json!({
+                                            "size": resp.body.as_ref().map(|b| b.len()).unwrap_or(0),
+                                            "mimeType": resp.content_type.clone().unwrap_or_default(),
+                                        });
+                                        if let Some(body) = resp.body.as_ref().filter(|b| !b.is_empty()) {
+                                            match std::str::from_utf8(body) {
+                                                Ok(text) => { content["text"] = serde_json::json!(text); }
+                                                Err(_) => {
+                                                    use base64::Engine;
+                                                    content["text"] = serde_json::json!(
+                                                        base64::engine::general_purpose::STANDARD.encode(body)
+                                                    );
+                                                    content["encoding"] = serde_json::json!("base64");
+                                                }
+                                            }
+                                        }
+                                        serde_json::json!({
+                                            "status": resp.status_code,
+                                            "statusText": resp.status_message.clone().unwrap_or_default(),
+                                            "httpVersion": resp.http_version_label(),
+                                            "headers": resp.header_pairs().into_iter().map(|(k, v)| {
+                                                serde_json::json!({"name": k, "value": v})
+                                            }).collect::<Vec<_>>(),
+                                            "content": content,
+                                        })
+                                    }).unwrap_or(serde_json::json!(null)),
+                                    "time": entry.response.as_ref().map(|r| r.duration_ms).unwrap_or(0),
+                                })
+                            }).collect::<Vec<_>>()
+                        }
+                    });
+                    if let Some(redactor) = state.redactor() {
+                        redactor.redact_json(&mut har);
+                    }
+                    Json(har).into_response()
+                }
+                Err(e) => (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(ErrorResponse {
+                        error: e.to_string(),
+                    }),
+                )
+                    .into_response(),
+            };
+        }
+    }
 
     match state.traffic_store.export_har(&session_id).await {
         Ok(mut har) => {
@@ -564,9 +748,33 @@ pub async fn export_curl(
     }
 }
 
+/// Escape a string for safe embedding inside POSIX single quotes.
+fn shell_escape_single(s: &str) -> String {
+    s.replace('\'', "'\\''")
+}
+
+/// Reject directory paths containing null bytes or `..` traversal components.
+fn is_safe_output_dir(dir: &str) -> bool {
+    let trimmed = dir.trim();
+    !trimmed.is_empty()
+        && !trimmed.contains('\0')
+        && !std::path::Path::new(trimmed)
+            .components()
+            .any(|c| matches!(c, std::path::Component::ParentDir))
+}
+
 /// Generate cURL command from request
 fn generate_curl(req: &madhyamas_core::RequestData) -> String {
-    let mut parts = vec![format!("curl -X {} '{}{}'", req.method, req.host, req.path)];
+    let url = if req.url.starts_with("http://") || req.url.starts_with("https://") {
+        req.url.clone()
+    } else {
+        format!("https://{}{}", req.host, req.path)
+    };
+    let mut parts = vec![format!(
+        "curl -X '{}' '{}'",
+        shell_escape_single(&req.method.to_string()),
+        shell_escape_single(&url)
+    )];
 
     for (key, value) in &req.headers {
         if !matches!(
@@ -574,10 +782,9 @@ fn generate_curl(req: &madhyamas_core::RequestData) -> String {
             "host" | "content-length" | "connection"
         ) {
             parts.push(format!(
-                "-H '{}{}: {}'",
-                if parts.len() > 1 { "  " } else { "" },
-                key,
-                value
+                "  -H '{}: {}'",
+                shell_escape_single(key),
+                shell_escape_single(value)
             ));
         }
     }
@@ -587,7 +794,7 @@ fn generate_curl(req: &madhyamas_core::RequestData) -> String {
             parts.push(format!(
                 "  -d '{}{}'",
                 if body_str.contains('\n') { "\n" } else { "" },
-                body_str.replace('\'', "'\\''")
+                shell_escape_single(body_str)
             ));
         }
     }
@@ -789,16 +996,22 @@ pub async fn patch_config(
             .into_response();
     };
 
-    // Acquire write lock and mutate the live config in place.
-    let mut config = proxy_config.write();
+    // Work on a clone so any validation failure returns 400 with zero partial
+    // mutations to the live config or traffic store.
+    let mut config = proxy_config.read().clone();
+    let mut new_max_requests: Option<usize> = None;
+    let mut new_max_body_size: Option<usize> = None;
+    let mut new_max_total_size_bytes: Option<usize> = None;
+    let mut new_capture_req_bodies: Option<bool> = None;
+    let mut new_capture_resp_bodies: Option<bool> = None;
+    let mut new_ignored_domains: Option<Vec<String>> = None;
 
     if let Some(v) = req.intercept_https {
         config.intercept_https = v;
     }
     if let Some(v) = req.max_requests {
         config.max_requests = v;
-        // Apply to the traffic store immediately (entry-count limit)
-        state.traffic_store.set_max_entries(v);
+        new_max_requests = Some(v);
     }
     if let Some(v) = req.verbose {
         config.verbose = v;
@@ -808,21 +1021,19 @@ pub async fn patch_config(
     }
     if let Some(v) = req.max_body_size {
         config.max_body_size = v;
-        // Apply to the traffic store immediately
-        state.traffic_store.set_max_body_size(v);
+        new_max_body_size = Some(v);
     }
     if let Some(v) = req.max_total_size_mb {
         match v {
             serde_json::Value::Null => {
                 config.max_total_size_mb = None;
-                state.traffic_store.set_max_total_size_bytes(0);
+                new_max_total_size_bytes = Some(0);
             }
             serde_json::Value::Number(n) => {
                 if let Some(mb) = n.as_u64() {
-                    config.max_total_size_mb = Some(mb as usize);
-                    state
-                        .traffic_store
-                        .set_max_total_size_bytes(mb as usize * 1024 * 1024);
+                    let mb_usize = mb as usize;
+                    config.max_total_size_mb = Some(mb_usize);
+                    new_max_total_size_bytes = Some(mb_usize.saturating_mul(1024 * 1024));
                 } else {
                     return (
                         StatusCode::BAD_REQUEST,
@@ -847,11 +1058,11 @@ pub async fn patch_config(
     }
     if let Some(v) = req.capture_request_bodies {
         config.capture_request_bodies = v;
-        state.traffic_store.set_capture_request_bodies(v);
+        new_capture_req_bodies = Some(v);
     }
     if let Some(v) = req.capture_response_bodies {
         config.capture_response_bodies = v;
-        state.traffic_store.set_capture_response_bodies(v);
+        new_capture_resp_bodies = Some(v);
     }
     if let Some(domains) = req.ignored_domains {
         // Normalize: trim, lowercase, deduplicate, drop empties
@@ -863,7 +1074,7 @@ pub async fn patch_config(
         cleaned.sort();
         cleaned.dedup();
         config.ignored_domains = cleaned.clone();
-        state.traffic_store.set_ignored_domains(cleaned);
+        new_ignored_domains = Some(cleaned);
     }
     if let Some(domains) = req.passthrough_domains {
         // Normalize: trim, lowercase, deduplicate, drop empties
@@ -1087,11 +1298,27 @@ pub async fn patch_config(
         "allowed_ips": config.allowed_ips,
     });
 
-    // Persist the updated config to disk so it survives restarts.
-    // We clone here because `save()` takes `&self` and we're holding a
-    // write lock — cloning avoids extending the lock scope across I/O.
+    // All validation passed — commit atomically to live config and traffic store.
+    if let Some(v) = new_max_requests {
+        state.traffic_store.set_max_entries(v);
+    }
+    if let Some(v) = new_max_body_size {
+        state.traffic_store.set_max_body_size(v);
+    }
+    if let Some(v) = new_max_total_size_bytes {
+        state.traffic_store.set_max_total_size_bytes(v);
+    }
+    if let Some(v) = new_capture_req_bodies {
+        state.traffic_store.set_capture_request_bodies(v);
+    }
+    if let Some(v) = new_capture_resp_bodies {
+        state.traffic_store.set_capture_response_bodies(v);
+    }
+    if let Some(domains) = new_ignored_domains {
+        state.traffic_store.set_ignored_domains(domains);
+    }
     let config_snapshot = config.clone();
-    drop(config); // release the write lock before disk I/O
+    *proxy_config.write() = config;
     if let Err(e) = config_snapshot.save() {
         tracing::warn!("Failed to persist config to disk: {}", e);
     }
@@ -1158,7 +1385,17 @@ pub async fn update_autosave_config(
     Json(req): Json<PatchAutoSaveRequest>,
 ) -> impl IntoResponse {
     // Resolve the target config: live manager config or proxy config.
-    let (enabled, interval, format, output_dir, max_backups, rotate_req, rotate_min) = {
+    let (
+        enabled,
+        interval,
+        format,
+        output_dir,
+        max_backups,
+        cur_rotate_req,
+        cur_rotate_min,
+        rotate_req,
+        rotate_min,
+    ) = {
         let current = if let Some(mgr) = state.autosave_manager.as_ref() {
             mgr.config().read().clone()
         } else if let Some(pc) = state.proxy_config.as_ref() {
@@ -1173,10 +1410,23 @@ pub async fn update_autosave_config(
                 .unwrap_or_else(|| current.export_format.clone()),
             req.output_dir.unwrap_or_else(|| current.output_dir.clone()),
             req.max_backups.unwrap_or(current.max_backups),
+            current.rotate_after_requests,
+            current.rotate_after_minutes,
             req.rotate_after_requests,
             req.rotate_after_minutes,
         )
     };
+
+    // Validate output_dir against traversal.
+    if !is_safe_output_dir(&output_dir) {
+        return (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": "output_dir must be a non-empty path without '..' traversal segments"
+            })),
+        )
+            .into_response();
+    }
 
     // Validate export format.
     let format_normalized = format.trim().to_lowercase();
@@ -1226,7 +1476,7 @@ pub async fn update_autosave_config(
             )
                 .into_response();
         }
-        None => None,
+        None => cur_rotate_req,
     };
 
     let rotate_after_minutes = match rotate_min {
@@ -1254,7 +1504,7 @@ pub async fn update_autosave_config(
             )
                 .into_response();
         }
-        None => None,
+        None => cur_rotate_min,
     };
 
     let new_cfg = madhyamas_core::AutoSaveConfig {
@@ -1564,15 +1814,39 @@ pub async fn import_session(
 // ==================== WebSocket Traffic ====================
 
 /// Get all WebSocket connections
-pub async fn get_ws_connections(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.ws_manager.get_connections())
+pub async fn get_ws_connections(
+    State(state): State<Arc<AppState>>,
+    device_scope: Option<axum::Extension<crate::auth::DeviceScope>>,
+) -> impl IntoResponse {
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Device-scoped keys cannot access unscoped WebSocket connections"
+                    .to_string(),
+            }),
+        )
+            .into_response();
+    }
+    Json(state.ws_manager.get_connections()).into_response()
 }
 
 /// Get a specific WebSocket connection
 pub async fn get_ws_connection(
     State(state): State<Arc<AppState>>,
+    device_scope: Option<axum::Extension<crate::auth::DeviceScope>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Device-scoped keys cannot access unscoped WebSocket connections"
+                    .to_string(),
+            }),
+        )
+            .into_response();
+    }
     match state.ws_manager.get_connection(&id) {
         Some(conn) => Json::<madhyamas_core::WsConnection>(conn).into_response(),
         None => (
@@ -1599,8 +1873,18 @@ pub struct WsMessagesQuery {
 /// Get WebSocket messages
 pub async fn get_ws_messages(
     State(state): State<Arc<AppState>>,
+    device_scope: Option<axum::Extension<crate::auth::DeviceScope>>,
     Query(query): Query<WsMessagesQuery>,
 ) -> impl IntoResponse {
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Device-scoped keys cannot access unscoped WebSocket messages".to_string(),
+            }),
+        )
+            .into_response();
+    }
     let filter = WsFilter {
         connection_id: query.connection_id,
         direction: query
@@ -1625,7 +1909,7 @@ pub async fn get_ws_messages(
         offset: query.offset,
     };
 
-    Json(state.ws_manager.get_messages(&filter))
+    Json(state.ws_manager.get_messages(&filter)).into_response()
 }
 
 /// Clear all WebSocket traffic
@@ -2105,7 +2389,17 @@ pub async fn update_mirror_config(
         enabled = v;
     }
     if let Some(ref dir) = req.output_dir {
-        output_dir = dir.trim().to_string();
+        let trimmed = dir.trim();
+        if !is_safe_output_dir(trimmed) {
+            return (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({
+                    "error": "output_dir must be a non-empty path without '..' traversal segments"
+                })),
+            )
+                .into_response();
+        }
+        output_dir = trimmed.to_string();
     }
     if let Some(v) = req.save_request_bodies {
         save_req = v;
@@ -2467,61 +2761,6 @@ fn parse_rotation(val: &serde_json::Value) -> Result<madhyamas_core::LogRotation
     }
 }
 
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use madhyamas_core::{DebugLogConfig, DebugLogLevel};
-
-    #[test]
-    fn debug_logging_json_serializes_all_fields() {
-        let cfg = DebugLogConfig {
-            enabled: true,
-            level: DebugLogLevel::Full,
-            host_filter: Some(vec!["a.com".to_string()]),
-            redact_headers: vec!["Authorization".to_string()],
-            redact_bodies: true,
-        };
-        let v = debug_logging_json(&cfg);
-        assert_eq!(v["enabled"], true);
-        assert_eq!(v["level"], "full");
-        assert_eq!(v["host_filter"], serde_json::json!(["a.com"]));
-        assert_eq!(v["redact_headers"], serde_json::json!(["Authorization"]));
-        assert_eq!(v["redact_bodies"], true);
-    }
-
-    /// Issue #108 data-axis intersection semantics (private helper — the
-    /// handler tests in tests/router.rs cover the None case end-to-end).
-    #[test]
-    fn resolve_device_scope_intersects_never_widens() {
-        let scope = Some(DeviceScope {
-            device_id: "dev-x".to_string(),
-        });
-        // No agent binding: whatever the caller asked, unchanged.
-        assert_eq!(resolve_device_scope(None, None), None);
-        assert_eq!(
-            resolve_device_scope(None, Some("dev-y")),
-            None,
-            "unbound principals keep their own filter"
-        );
-        // Bound, no caller filter: forced to the parent.
-        assert_eq!(
-            resolve_device_scope(scope.clone(), None),
-            Some(Ok("dev-x".to_string()))
-        );
-        // Bound, same device: kept.
-        assert_eq!(
-            resolve_device_scope(scope.clone(), Some("dev-x")),
-            Some(Ok("dev-x".to_string()))
-        );
-        // Bound, different device: empty intersection.
-        assert_eq!(
-            resolve_device_scope(scope, Some("dev-y")),
-            Some(Err(())),
-            "naming another device yields the empty intersection"
-        );
-    }
-}
-
 /// ── Secrets management (issue #87) ─────────────────────────────────────
 ///
 /// Values are write-only: no endpoint ever returns a plaintext secret
@@ -2604,5 +2843,60 @@ pub async fn delete_secret(
             }),
         )
             .into_response()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use madhyamas_core::{DebugLogConfig, DebugLogLevel};
+
+    #[test]
+    fn debug_logging_json_serializes_all_fields() {
+        let cfg = DebugLogConfig {
+            enabled: true,
+            level: DebugLogLevel::Full,
+            host_filter: Some(vec!["a.com".to_string()]),
+            redact_headers: vec!["Authorization".to_string()],
+            redact_bodies: true,
+        };
+        let v = debug_logging_json(&cfg);
+        assert_eq!(v["enabled"], true);
+        assert_eq!(v["level"], "full");
+        assert_eq!(v["host_filter"], serde_json::json!(["a.com"]));
+        assert_eq!(v["redact_headers"], serde_json::json!(["Authorization"]));
+        assert_eq!(v["redact_bodies"], true);
+    }
+
+    /// Issue #108 data-axis intersection semantics (private helper — the
+    /// handler tests in tests/router.rs cover the None case end-to-end).
+    #[test]
+    fn resolve_device_scope_intersects_never_widens() {
+        let scope = Some(DeviceScope {
+            device_id: "dev-x".to_string(),
+        });
+        // No agent binding: whatever the caller asked, unchanged.
+        assert_eq!(resolve_device_scope(None, None), None);
+        assert_eq!(
+            resolve_device_scope(None, Some("dev-y")),
+            None,
+            "unbound principals keep their own filter"
+        );
+        // Bound, no caller filter: forced to the parent.
+        assert_eq!(
+            resolve_device_scope(scope.clone(), None),
+            Some(Ok("dev-x".to_string()))
+        );
+        // Bound, same device: kept.
+        assert_eq!(
+            resolve_device_scope(scope.clone(), Some("dev-x")),
+            Some(Ok("dev-x".to_string()))
+        );
+        // Bound, different device: empty intersection.
+        assert_eq!(
+            resolve_device_scope(scope, Some("dev-y")),
+            Some(Err(())),
+            "naming another device yields the empty intersection"
+        );
     }
 }

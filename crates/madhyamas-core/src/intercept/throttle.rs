@@ -177,7 +177,8 @@ impl ThrottleProfile {
             return false;
         }
         use rand::Rng;
-        rand::rng().random_ratio(self.packet_loss_percent as u32, 100)
+        let pct = self.packet_loss_percent.min(100) as u32;
+        rand::rng().random_ratio(pct, 100)
     }
 }
 

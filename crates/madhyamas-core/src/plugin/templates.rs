@@ -132,7 +132,23 @@ impl PluginTemplates {
         plugin_name: &str,
         output_dir: &Path,
     ) -> crate::Result<()> {
+        let valid_name = !plugin_name.is_empty()
+            && plugin_name.len() <= 64
+            && plugin_name
+                .chars()
+                .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if !valid_name {
+            return Err(Error::Config(format!(
+                "invalid plugin name '{}': use 1-64 ASCII letters, digits, '-' or '_'",
+                plugin_name
+            )));
+        }
         let plugin_dir = output_dir.join(plugin_name);
+        if plugin_dir.parent() != Some(output_dir) {
+            return Err(Error::Config(
+                "plugin scaffold path escapes output directory".into(),
+            ));
+        }
         if plugin_dir.exists() {
             return Err(Error::Config(format!(
                 "output directory already exists: {:?}",

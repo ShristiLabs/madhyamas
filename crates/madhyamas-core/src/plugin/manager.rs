@@ -505,6 +505,9 @@ impl PluginManager {
         hook: PluginHook,
         mut context: PluginContext,
     ) -> Vec<(String, PluginResult)> {
+        if !self.is_enabled() {
+            return Vec::new();
+        }
         let plugins = self.get_plugins_for_hook(hook);
         let mut results = Vec::new();
 
@@ -693,15 +696,14 @@ impl PluginManager {
 
     /// Uninstall a plugin (remove from disk + persistence + unload).
     pub async fn uninstall_plugin(&self, id: &str) -> crate::Result<()> {
+        let fallback_path = self.get_plugin(id).map(|p| p.path);
         self.stop_timer(id);
         self.unload_plugin(id);
         if let Some(installer) = &self.installer {
             installer.uninstall(id).await?;
-        } else {
-            // Fallback: remove from the first plugin dir that contains it.
-            if let Some(plugin) = self.get_plugin(id) {
-                let _ = std::fs::remove_dir_all(&plugin.path);
-            }
+        } else if let Some(path) = fallback_path {
+            // Fallback: remove the plugin directory captured before unload.
+            let _ = tokio::fs::remove_dir_all(path).await;
         }
         Ok(())
     }

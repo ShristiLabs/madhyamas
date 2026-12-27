@@ -108,6 +108,7 @@ impl ApiClient {
             .default_headers(default_headers)
             .build()
             .unwrap_or_else(|_| reqwest::Client::new());
+        let base_url = base_url.trim_end_matches('/').to_string();
         Self { client, base_url }
     }
 

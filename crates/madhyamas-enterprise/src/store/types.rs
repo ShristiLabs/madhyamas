@@ -14,6 +14,13 @@ use sqlx::FromRow;
 use crate::audit::{AuditEvent, AuditEventType};
 use crate::user::{User, UserRole, UserStatus};
 
+/// Persisted per-user onboarding wizard progress.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct OnboardingStateRecord {
+    pub completed_steps: Vec<String>,
+    pub skipped: bool,
+}
+
 /// Database row for the `users` table.
 #[derive(Debug, Clone, Serialize, Deserialize, FromRow)]
 pub struct UserRecord {

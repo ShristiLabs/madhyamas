@@ -119,13 +119,8 @@ struct Args {
     verbose: bool,
 
     /// Maximum requests to keep in memory
-    #[arg(
-        long,
-        env = "MADHYAMAS_MAX_REQUESTS",
-        default_value = "10000",
-        global = true
-    )]
-    max_requests: usize,
+    #[arg(long, env = "MADHYAMAS_MAX_REQUESTS", global = true)]
+    max_requests: Option<usize>,
 
     /// Disable HTTPS interception
     #[arg(long, env = "MADHYAMAS_NO_HTTPS", global = true)]
@@ -458,6 +453,7 @@ enum Command {
 #[tokio::main]
 async fn main() -> Result<()> {
     // Install rustls crypto provider (required by rustls 0.23+)
+    #[allow(deprecated)] // Intentional: workspace uses ring CryptoProvider explicitly.
     rustls::crypto::ring::default_provider()
         .install_default()
         .expect("Failed to install rustls CryptoProvider");
@@ -865,8 +861,20 @@ async fn run_proxy_server(args: Args, log_handle: LogHandle) -> Result<()> {
                 .unwrap_or(defaults.log_path)
         }),
         verbose: args.verbose,
-        max_requests: args.max_requests,
-        intercept_https: !args.no_https,
+        max_requests: args.max_requests.unwrap_or_else(|| {
+            saved
+                .as_ref()
+                .map(|s| s.max_requests)
+                .unwrap_or(defaults.max_requests)
+        }),
+        intercept_https: if args.no_https {
+            false
+        } else {
+            saved
+                .as_ref()
+                .map(|s| s.intercept_https)
+                .unwrap_or(defaults.intercept_https)
+        },
         // These fields have no CLI arg — preserve the saved value if present,
         // otherwise use the default. This is what makes runtime API changes
         // (passthrough_domains, max_body_size) persist across restarts.
@@ -1104,7 +1112,7 @@ async fn run_proxy_server(args: Args, log_handle: LogHandle) -> Result<()> {
             store.set_max_body_size(config.max_body_size);
             store.set_max_entries(config.max_requests);
             if let Some(mb) = config.max_total_size_mb {
-                store.set_max_total_size_bytes(mb * 1024 * 1024);
+                store.set_max_total_size_bytes(mb.saturating_mul(1024 * 1024));
             }
             store.set_capture_request_bodies(config.capture_request_bodies);
             store.set_capture_response_bodies(config.capture_response_bodies);
@@ -1505,11 +1513,8 @@ async fn run_proxy_server(args: Args, log_handle: LogHandle) -> Result<()> {
     };
 
     let proxy_engine_clone = proxy_engine.clone();
-    let proxy_task = tokio::spawn(async move {
-        if let Err(e) = proxy_engine_clone.start().await {
-            tracing::error!("Proxy engine error: {}", e);
-        }
-    });
+    // Spawn the proxy listener AFTER enterprise auth initialization below so
+    // --require-proxy-auth / --proxy-auth have no unauthenticated window.
 
     let api_state = madhyamas_api::AppState::new(traffic_store.clone())
         .with_cert_manager(cert_manager_for_api)
@@ -1546,13 +1551,30 @@ async fn run_proxy_server(args: Args, log_handle: LogHandle) -> Result<()> {
     // enterprise code is linked.
     #[cfg(feature = "enterprise")]
     let (api_state, enterprise_router, redis_state_for_shutdown, api_auth) = {
-        let jwt_secret = args.jwt_secret.clone().unwrap_or_else(|| {
-            tracing::warn!(
-                "No --jwt-secret provided; using default development secret. \
-                 Set --jwt-secret or MADHYAMAS_JWT_SECRET in production."
-            );
-            madhyamas_enterprise::AuthConfig::default().jwt_secret
-        });
+        let default_secret = madhyamas_enterprise::AuthConfig::default().jwt_secret;
+        let jwt_secret = match args.jwt_secret.clone() {
+            Some(s) if !s.trim().is_empty() && s != default_secret => s,
+            Some(_) if args.enable_auth => {
+                anyhow::bail!(
+                    "Refusing to start with --enable-auth using an empty or default JWT secret. \
+                     Set a strong unique --jwt-secret or MADHYAMAS_JWT_SECRET."
+                );
+            }
+            Some(s) => s,
+            None if args.enable_auth => {
+                anyhow::bail!(
+                    "Authentication is enabled (--enable-auth) but no JWT secret was provided. \
+                     Set --jwt-secret or MADHYAMAS_JWT_SECRET."
+                );
+            }
+            None => {
+                tracing::warn!(
+                    "No --jwt-secret provided (auth disabled); using default development secret. \
+                     Set --jwt-secret or MADHYAMAS_JWT_SECRET before enabling --enable-auth."
+                );
+                default_secret
+            }
+        };
         let auth_config = madhyamas_enterprise::AuthConfig {
             enabled: args.enable_auth,
             jwt_secret: jwt_secret.clone(),
@@ -1693,11 +1715,17 @@ async fn run_proxy_server(args: Args, log_handle: LogHandle) -> Result<()> {
         // broadcasting + license seat tracking. When omitted, multi-instance
         // features are disabled (single-instance mode).
         let instance_id = uuid::Uuid::new_v4().to_string();
+        if let Some(ref ca_cert) = args.redis_ca_cert {
+            tracing::warn!(
+                "--redis-ca-cert ({}) is currently ignored: custom CA certificates for rediss:// are not yet wired into RedisState",
+                ca_cert
+            );
+        }
         let redis_state: Option<std::sync::Arc<madhyamas_enterprise::RedisState>> =
             if let Some(ref redis_url) = args.redis_url {
                 tracing::info!(
                     "Connecting to Redis for multi-instance state: {}",
-                    redis_url
+                    redact_db_url(redis_url)
                 );
                 let state = madhyamas_enterprise::RedisState::new(redis_url, instance_id.clone())
                     .await
@@ -1797,6 +1825,7 @@ async fn run_proxy_server(args: Args, log_handle: LogHandle) -> Result<()> {
         let audit = std::sync::Arc::new(
             madhyamas_enterprise::AuditLogger::default().with_store(store.clone()),
         );
+        audit.hydrate_last_hash().await;
         // Enterprise secrets (#87): swap the OSS file keystore backing for
         // the enterprise store (sealed blobs, RBAC-governed management) and
         // forward secret access events to the audit trail. The shared
@@ -2073,6 +2102,14 @@ async fn run_proxy_server(args: Args, log_handle: LogHandle) -> Result<()> {
     // unauthenticated, exactly as before issue #107.
     #[cfg(not(feature = "enterprise"))]
     let api_auth: Option<madhyamas_api::ApiAuthMiddleware> = None;
+
+    // Start the proxy listener now that enterprise auth validators (when
+    // compiled in) are installed — avoids an unauthenticated startup window.
+    let proxy_task = tokio::spawn(async move {
+        if let Err(e) = proxy_engine_clone.start().await {
+            tracing::error!("Proxy engine error: {}", e);
+        }
+    });
 
     let rate_limit_config = if args.rate_limit {
         RateLimitConfig::enabled(args.rate_limit_rps, args.rate_limit_burst)
@@ -2432,7 +2469,7 @@ fn configure_traffic_store(store: &TrafficStore, config: &ProxyConfig) {
     store.set_max_body_size(config.max_body_size);
     store.set_max_entries(config.max_requests);
     if let Some(mb) = config.max_total_size_mb {
-        store.set_max_total_size_bytes(mb * 1024 * 1024);
+        store.set_max_total_size_bytes(mb.saturating_mul(1024 * 1024));
     }
     store.set_capture_request_bodies(config.capture_request_bodies);
     store.set_capture_response_bodies(config.capture_response_bodies);

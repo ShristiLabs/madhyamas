@@ -70,4 +70,7 @@ jobs:
     uses: ./.github/workflows/ci.yml
     with:
       ref: ${{ github.event.pull_request.head.sha }}
-    secrets: inherit
+    # Never inherit all repository secrets into a pull_request_target run
+    # that checks out and executes code from a dependency bump PR.
+    secrets:
+      LICENSING_TOKEN: ${{ secrets.LICENSING_TOKEN }}

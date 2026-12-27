@@ -141,12 +141,19 @@ impl PluginInstaller {
         // top-level directory.
         let (manifest, manifest_dir) = find_manifest(temp_dir.path())?;
         let plugin_id = manifest.id.clone();
+        validate_plugin_id(&plugin_id)?;
 
-        // 4. Verify publisher signature if declared.
-        let signature_verified = verify_signature(&manifest, &bytes, &manifest_dir)?;
+        // 4. Verify publisher signature if declared (and enforce trusted_publishers).
+        let signature_verified =
+            verify_signature(&manifest, &bytes, &manifest_dir, &self.trusted_publishers)?;
 
-        // 5. Move into the final location.
+        // 5. Move into the final location (strictly inside base_dir).
         let dest = self.base_dir.join(&plugin_id);
+        if dest.parent() != Some(self.base_dir.as_path()) {
+            return Err(Error::Config(
+                "plugin install path escapes base directory".into(),
+            ));
+        }
         if dest.exists() {
             // Reinstall: remove the old copy first.
             std::fs::remove_dir_all(&dest)?;
@@ -175,7 +182,13 @@ impl PluginInstaller {
 
     /// Uninstall a plugin: remove its directory and persisted state.
     pub async fn uninstall(&self, plugin_id: &str) -> crate::Result<()> {
+        validate_plugin_id(plugin_id)?;
         let dest = self.base_dir.join(plugin_id);
+        if dest.parent() != Some(self.base_dir.as_path()) {
+            return Err(Error::Config(
+                "plugin uninstall path escapes base directory".into(),
+            ));
+        }
         if dest.exists() {
             std::fs::remove_dir_all(&dest)?;
         }
@@ -192,33 +205,62 @@ impl PluginInstaller {
     }
 }
 
-async fn download(url: &str) -> crate::Result<Vec<u8>> {
-    // Support file:// URLs for local plugin packages (useful for development
-    // and testing). reqwest does not handle the file:// scheme.
-    if let Some(path) = url.strip_prefix("file://") {
-        return std::fs::read(path)
-            .map_err(|e| Error::Config(format!("failed to read local file '{}': {}", path, e)));
-    }
+const MAX_PLUGIN_DOWNLOAD_BYTES: usize = 64 * 1024 * 1024;
+const MAX_ZIP_ENTRIES: usize = 1024;
+const MAX_ZIP_ENTRY_BYTES: u64 = 32 * 1024 * 1024;
+const MAX_ZIP_TOTAL_BYTES: u64 = 128 * 1024 * 1024;
 
-    let client = reqwest::Client::builder()
-        .timeout(std::time::Duration::from_secs(60))
-        .build()
-        .map_err(|e| Error::Config(format!("http client: {}", e)))?;
-    let resp = client
-        .get(url)
-        .send()
-        .await
-        .map_err(|e| Error::Config(format!("download failed: {}", e)))?;
+/// Validate a plugin ID before using it as a filesystem path component.
+fn validate_plugin_id(id: &str) -> crate::Result<()> {
+    let valid = !id.is_empty()
+        && id.len() <= 128
+        && !id.starts_with('.')
+        && !id.contains("..")
+        && id
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.');
+    if !valid {
+        return Err(Error::Config(format!(
+            "invalid plugin id '{}': must contain only ASCII letters, digits, '.', '-', '_'",
+            id
+        )));
+    }
+    Ok(())
+}
+
+async fn download(url: &str) -> crate::Result<Vec<u8>> {
+    let resp = super::fetch_public_url(
+        url,
+        Some(std::time::Duration::from_secs(10)),
+        std::time::Duration::from_secs(60),
+        None,
+        "download",
+    )
+    .await?;
     if !resp.status().is_success() {
         return Err(Error::Config(format!(
             "download failed: HTTP {}",
             resp.status()
         )));
     }
+    if let Some(len) = resp.content_length() {
+        if len > MAX_PLUGIN_DOWNLOAD_BYTES as u64 {
+            return Err(Error::Config(format!(
+                "plugin archive exceeds maximum size ({} bytes)",
+                MAX_PLUGIN_DOWNLOAD_BYTES
+            )));
+        }
+    }
     let bytes = resp
         .bytes()
         .await
         .map_err(|e| Error::Config(format!("download body: {}", e)))?;
+    if bytes.len() > MAX_PLUGIN_DOWNLOAD_BYTES {
+        return Err(Error::Config(format!(
+            "plugin archive exceeds maximum size ({} bytes)",
+            MAX_PLUGIN_DOWNLOAD_BYTES
+        )));
+    }
     Ok(bytes.to_vec())
 }
 
@@ -233,13 +275,27 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> crate::Result<()> {
     let cursor = Cursor::new(bytes);
     let mut archive =
         ZipArchive::new(cursor).map_err(|e| Error::Config(format!("invalid zip: {}", e)))?;
+    if archive.len() > MAX_ZIP_ENTRIES {
+        return Err(Error::Config(format!(
+            "zip contains too many entries (max {})",
+            MAX_ZIP_ENTRIES
+        )));
+    }
+    let mut total_written: u64 = 0;
     for i in 0..archive.len() {
-        let mut entry = archive
+        let entry = archive
             .by_index(i)
             .map_err(|e| Error::Config(format!("zip entry {}: {}", i, e)))?;
-        let entry_name = entry.name().to_string();
-        // Guard against zip-slip: reject absolute paths and `..` components.
-        if entry_name.contains("..") || PathBuf::from(&entry_name).is_absolute() {
+        let entry_name = entry
+            .name()
+            .map_err(|e| Error::Config(format!("Invalid zip entry name: {e}")))?
+            .into_owned();
+        // Guard against zip-slip: reject absolute paths, backslashes, and `..`.
+        if entry_name.contains("..")
+            || entry_name.contains('\\')
+            || entry_name.contains('\0')
+            || PathBuf::from(&entry_name).is_absolute()
+        {
             return Err(Error::Config(format!(
                 "zip entry '{}' escapes the install directory (zip-slip)",
                 entry_name
@@ -253,8 +309,21 @@ fn extract_zip(bytes: &[u8], dest: &Path) -> crate::Result<()> {
                 std::fs::create_dir_all(parent)?;
             }
             let mut out = std::fs::File::create(&outpath)?;
-            let mut buf = Vec::with_capacity(8192);
-            entry.read_to_end(&mut buf)?;
+            let mut buf = Vec::new();
+            let mut limited = entry.take(MAX_ZIP_ENTRY_BYTES + 1);
+            limited.read_to_end(&mut buf)?;
+            if buf.len() as u64 > MAX_ZIP_ENTRY_BYTES {
+                return Err(Error::Config(format!(
+                    "zip entry '{}' exceeds maximum uncompressed size",
+                    entry_name
+                )));
+            }
+            total_written = total_written.saturating_add(buf.len() as u64);
+            if total_written > MAX_ZIP_TOTAL_BYTES {
+                return Err(Error::Config(
+                    "zip archive exceeds maximum total uncompressed size".into(),
+                ));
+            }
             out.write_all(&buf)?;
         }
     }
@@ -329,11 +398,31 @@ fn verify_signature(
     manifest: &PluginManifest,
     zip_bytes: &[u8],
     manifest_dir: &Path,
+    trusted_publishers: &[String],
 ) -> crate::Result<bool> {
     let Some(pubkey_hex) = &manifest.publisher_public_key else {
+        // If trusted publishers are configured, reject unsigned plugins.
+        if !trusted_publishers.is_empty() {
+            return Err(Error::Config(format!(
+                "plugin {} is unsigned but trusted_publishers enforcement is enabled",
+                manifest.id
+            )));
+        }
         // No publisher key declared — unsigned plugin.
         return Ok(false);
     };
+
+    // Enforce trusted_publishers allowlist when configured.
+    if !trusted_publishers.is_empty()
+        && !trusted_publishers
+            .iter()
+            .any(|k| k.eq_ignore_ascii_case(pubkey_hex))
+    {
+        return Err(Error::Config(format!(
+            "plugin {} publisher key is not in trusted_publishers",
+            manifest.id
+        )));
+    }
 
     // Parse the hex-encoded Ed25519 public key (32 bytes).
     let pubkey_bytes = hex_decode(pubkey_hex).map_err(|e| {
@@ -349,23 +438,24 @@ fn verify_signature(
             pubkey_bytes.len()
         )));
     }
-    let verifying_key = VerifyingKey::from_bytes(pubkey_bytes.as_slice().try_into().unwrap())
-        .map_err(|e| {
-            Error::Config(format!(
-                "plugin {} has invalid Ed25519 public key: {}",
-                manifest.id, e
-            ))
-        })?;
+    let key_array: [u8; 32] = pubkey_bytes
+        .as_slice()
+        .try_into()
+        .map_err(|_| Error::Config("publisher public key length mismatch".into()))?;
+    let verifying_key = VerifyingKey::from_bytes(&key_array).map_err(|e| {
+        Error::Config(format!(
+            "plugin {} has invalid Ed25519 public key: {}",
+            manifest.id, e
+        ))
+    })?;
 
-    // Look for signature.sig alongside the manifest.
+    // Look for signature.sig alongside the manifest — fail closed if missing.
     let sig_path = manifest_dir.join("signature.sig");
     if !sig_path.exists() {
-        warn!(
-            "plugin {} declares a publisher key but no signature.sig file was found; \
-             treating as unverified",
+        return Err(Error::Config(format!(
+            "plugin {} declares a publisher_public_key but signature.sig is missing",
             manifest.id
-        );
-        return Ok(false);
+        )));
     }
 
     let sig_bytes = std::fs::read(&sig_path)?;

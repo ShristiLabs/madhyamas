@@ -74,14 +74,30 @@ pub fn compress_body(body: &[u8]) -> (Vec<u8>, bool) {
     }
 }
 
+/// Maximum allowed size of a decompressed body (128 MiB) to guard against
+/// zstd decompression bombs.
+const MAX_DECOMPRESSED_BODY_BYTES: u64 = 128 * 1024 * 1024;
+
 /// Decompress a body if the `compressed` flag is true; otherwise return
 /// the bytes as-is.
 pub fn decompress_body(body: &[u8], compressed: bool) -> Result<Vec<u8>, Error> {
     if !compressed {
         return Ok(body.to_vec());
     }
-    zstd::stream::decode_all(body)
-        .map_err(|e| Error::Config(format!("zstd decompression failed: {e}")))
+    use std::io::Read;
+    let decoder = zstd::stream::Decoder::new(body)
+        .map_err(|e| Error::Config(format!("zstd decompression init failed: {e}")))?;
+    let mut out = Vec::new();
+    decoder
+        .take(MAX_DECOMPRESSED_BODY_BYTES + 1)
+        .read_to_end(&mut out)
+        .map_err(|e| Error::Config(format!("zstd decompression failed: {e}")))?;
+    if out.len() as u64 > MAX_DECOMPRESSED_BODY_BYTES {
+        return Err(Error::Config(
+            "decompressed body exceeds maximum allowed size".into(),
+        ));
+    }
+    Ok(out)
 }
 
 /// Classify a body by size to determine its storage tier.

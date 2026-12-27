@@ -332,7 +332,8 @@ export function useClearGrpcFrames() {
       return apiPostVoid('/grpc/clear');
     },
     onSuccess: () => {
-      queryClient.invalidateQueries({ queryKey: ['grpc-frames', 'grpc-stats'] });
+      queryClient.invalidateQueries({ queryKey: ['grpc-frames'] });
+      queryClient.invalidateQueries({ queryKey: ['grpc-stats'] });
     },
   });
 }

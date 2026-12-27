@@ -454,6 +454,7 @@ impl BlockListManager {
                 status_code: entry.status_code,
                 status_message: Some(block_status_message(entry.status_code)),
                 headers,
+                raw_headers: Vec::new(),
                 body: Some(entry.response_body.into_bytes()),
                 content_type: Some(entry.content_type),
                 duration_ms: 0,

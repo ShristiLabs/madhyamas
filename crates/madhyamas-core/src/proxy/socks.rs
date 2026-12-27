@@ -427,6 +427,12 @@ pub async fn serve_socks5(ctx: SocksContext) -> crate::Result<()> {
         let traffic_tx = ctx.traffic_tx.clone();
         let auth_user = auth_user.clone();
         let auth_pass = auth_pass.clone();
+        let self_guard = (
+            ctx.config.proxy_port,
+            ctx.config.socks_port(),
+            ctx.config.host.clone(),
+            ctx.config.public_ip.clone(),
+        );
         // Issue #103: capture the client address (otherwise only used for
         // the IP ACL above) so the tunnel's traffic entry can be
         // attributed to its origin.
@@ -434,7 +440,7 @@ pub async fn serve_socks5(ctx: SocksContext) -> crate::Result<()> {
 
         tokio::spawn(async move {
             debug!("SOCKS5 connection from {}", client_addr);
-            if let Err(e) = handle_socks5_connection(
+            if let Err(e) = handle_socks5_connection_inner(
                 client_socket,
                 &*traffic_store,
                 &traffic_tx,
@@ -442,6 +448,12 @@ pub async fn serve_socks5(ctx: SocksContext) -> crate::Result<()> {
                 auth_user.as_deref(),
                 auth_pass.as_deref(),
                 attribution,
+                Some((
+                    self_guard.0,
+                    self_guard.1,
+                    self_guard.2.as_str(),
+                    self_guard.3.as_deref(),
+                )),
             )
             .await
             {
@@ -457,7 +469,7 @@ pub async fn serve_socks5(ctx: SocksContext) -> crate::Result<()> {
 /// This is the top-level per-connection handler. It is `pub` so it can be
 /// invoked directly by tests with an already-connected stream.
 pub async fn handle_socks5_connection(
-    mut client_socket: TcpStream,
+    client_socket: TcpStream,
     traffic_store: &(dyn TrafficStoreBackend + Send + Sync),
     traffic_tx: &tokio::sync::broadcast::Sender<TrafficEntry>,
     require_auth: bool,
@@ -465,21 +477,50 @@ pub async fn handle_socks5_connection(
     auth_password: Option<&str>,
     attribution: AttributionContext,
 ) -> crate::Result<()> {
+    handle_socks5_connection_inner(
+        client_socket,
+        traffic_store,
+        traffic_tx,
+        require_auth,
+        auth_username,
+        auth_password,
+        attribution,
+        None,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+async fn handle_socks5_connection_inner(
+    mut client_socket: TcpStream,
+    traffic_store: &(dyn TrafficStoreBackend + Send + Sync),
+    traffic_tx: &tokio::sync::broadcast::Sender<TrafficEntry>,
+    require_auth: bool,
+    auth_username: Option<&str>,
+    auth_password: Option<&str>,
+    attribution: AttributionContext,
+    self_guard: Option<(u16, u16, &str, Option<&str>)>,
+) -> crate::Result<()> {
+    const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
     // ── 1. Method negotiation (greeting) ───────────────────────────────
     // The greeting is short (≤ 257 bytes); read up to that much. We read
     // exactly the greeting first, then the request, because the request may
     // follow immediately in the same TCP segment.
     let mut greeting_buf = [0u8; 2];
-    client_socket
-        .read_exact(&mut greeting_buf)
-        .await
-        .map_err(|e| Error::Proxy(format!("Failed to read SOCKS5 greeting: {}", e)))?;
+    tokio::time::timeout(
+        HANDSHAKE_TIMEOUT,
+        client_socket.read_exact(&mut greeting_buf),
+    )
+    .await
+    .map_err(|_| Error::Proxy("Timed out reading SOCKS5 greeting".into()))?
+    .map_err(|e| Error::Proxy(format!("Failed to read SOCKS5 greeting: {}", e)))?;
 
     let nmethods = greeting_buf[1] as usize;
     let mut methods = vec![0u8; nmethods];
-    client_socket
-        .read_exact(&mut methods)
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, client_socket.read_exact(&mut methods))
         .await
+        .map_err(|_| Error::Proxy("Timed out reading SOCKS5 methods".into()))?
         .map_err(|e| Error::Proxy(format!("Failed to read SOCKS5 methods: {}", e)))?;
 
     let mut full_greeting = Vec::with_capacity(2 + nmethods);
@@ -507,27 +548,33 @@ pub async fn handle_socks5_connection(
     if method == METHOD_USER_PASS {
         // First two bytes: version + username length.
         let mut auth_hdr = [0u8; 2];
-        client_socket
-            .read_exact(&mut auth_hdr)
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, client_socket.read_exact(&mut auth_hdr))
             .await
+            .map_err(|_| Error::Proxy("Timed out reading SOCKS5 auth header".into()))?
             .map_err(|e| Error::Proxy(format!("Failed to read SOCKS5 auth header: {}", e)))?;
         let ulen = auth_hdr[1] as usize;
         let mut username_buf = vec![0u8; ulen];
-        client_socket
-            .read_exact(&mut username_buf)
-            .await
-            .map_err(|e| Error::Proxy(format!("Failed to read SOCKS5 username: {}", e)))?;
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            client_socket.read_exact(&mut username_buf),
+        )
+        .await
+        .map_err(|_| Error::Proxy("Timed out reading SOCKS5 username".into()))?
+        .map_err(|e| Error::Proxy(format!("Failed to read SOCKS5 username: {}", e)))?;
         let mut plen_buf = [0u8; 1];
-        client_socket
-            .read_exact(&mut plen_buf)
+        tokio::time::timeout(HANDSHAKE_TIMEOUT, client_socket.read_exact(&mut plen_buf))
             .await
+            .map_err(|_| Error::Proxy("Timed out reading SOCKS5 password length".into()))?
             .map_err(|e| Error::Proxy(format!("Failed to read SOCKS5 password length: {}", e)))?;
         let plen = plen_buf[0] as usize;
         let mut password_buf = vec![0u8; plen];
-        client_socket
-            .read_exact(&mut password_buf)
-            .await
-            .map_err(|e| Error::Proxy(format!("Failed to read SOCKS5 password: {}", e)))?;
+        tokio::time::timeout(
+            HANDSHAKE_TIMEOUT,
+            client_socket.read_exact(&mut password_buf),
+        )
+        .await
+        .map_err(|_| Error::Proxy("Timed out reading SOCKS5 password".into()))?
+        .map_err(|e| Error::Proxy(format!("Failed to read SOCKS5 password: {}", e)))?;
 
         let mut full_auth = Vec::with_capacity(2 + ulen + 1 + plen);
         full_auth.extend_from_slice(&auth_hdr);
@@ -557,9 +604,9 @@ pub async fn handle_socks5_connection(
     // ── 3. Request ────────────────────────────────────────────────────
     // Fixed 4-byte header: VER CMD RSV ATYP.
     let mut req_hdr = [0u8; 4];
-    client_socket
-        .read_exact(&mut req_hdr)
+    tokio::time::timeout(HANDSHAKE_TIMEOUT, client_socket.read_exact(&mut req_hdr))
         .await
+        .map_err(|_| Error::Proxy("Timed out reading SOCKS5 request header".into()))?
         .map_err(|e| Error::Proxy(format!("Failed to read SOCKS5 request header: {}", e)))?;
 
     let atyp = req_hdr[3];
@@ -626,7 +673,24 @@ pub async fn handle_socks5_connection(
 
     let host_str = request.host.as_str();
     let port = request.port;
-    info!("SOCKS5 CONNECT: {}:{}", host_str, port);
+    let target_addr = crate::proxy::engine::format_host_port(&host_str, port);
+    info!("SOCKS5 CONNECT: {}", target_addr);
+
+    // Guard against self-proxy infinite loops.
+    if let Some((proxy_port, socks_port, bind_host, public_ip)) = self_guard {
+        if (port == proxy_port || port == socks_port)
+            && crate::proxy::engine::is_local_or_self_host(&host_str, bind_host, public_ip)
+        {
+            warn!("SOCKS5: rejected self-proxy target {}", target_addr);
+            let _ = client_socket
+                .write_all(&build_connect_reply(SocksReply::ConnectionNotAllowed, None))
+                .await;
+            return Err(Error::Proxy(format!(
+                "Refusing SOCKS5 tunnel to own listener {}",
+                target_addr
+            )));
+        }
+    }
 
     // ── 4. Record a traffic entry ──────────────────────────────────────
     // Issue #105: like the HTTP listener's entry-construction points, the
@@ -643,10 +707,11 @@ pub async fn handle_socks5_connection(
         &session_id,
         RequestData {
             method: crate::traffic::HttpMethod::Connect,
-            url: format!("{}://{}:{}/", scheme, host_str, port),
+            url: format!("{}://{}/", scheme, target_addr),
             host: host_str.clone(),
             path: format!(":{}", port),
             headers: std::collections::HashMap::new(),
+            raw_headers: Vec::new(),
             body: None,
             content_type: None,
             http_version: Some("SOCKS5".to_string()),
@@ -659,7 +724,6 @@ pub async fn handle_socks5_connection(
     let _ = traffic_tx.send(entry.clone());
 
     // ── 5. Dial the target ─────────────────────────────────────────────
-    let target_addr = format!("{}:{}", host_str, port);
     let upstream_socket =
         match tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(&target_addr)).await
         {
@@ -670,33 +734,31 @@ pub async fn handle_socks5_connection(
                 let _ = client_socket
                     .write_all(&build_connect_reply(reply, None))
                     .await;
-                let _ = traffic_store
-                    .store_response(
-                        &entry.id,
-                        &crate::traffic::ResponseData {
-                            status_code: 502,
-                            status_message: Some(format!(
-                                "Bad Gateway (SOCKS5 connect failed: {})",
-                                reply.as_str()
-                            )),
-                            headers: std::collections::HashMap::new(),
-                            body: Some(
-                                format!(
-                                    "SOCKS5 CONNECT to {} failed.\n\nError: {}\n\n\
-                                 The target was unreachable. SOCKS5 tunnels the \
-                                 connection directly; the request/response contents \
-                                 are not inspected.",
-                                    target_addr, e
-                                )
-                                .into_bytes(),
-                            ),
-                            content_type: Some("text/plain".to_string()),
-                            duration_ms: 0,
-                            http_version: Some("SOCKS5".to_string()),
-                            timing: None,
-                        },
-                    )
-                    .await;
+                let resp = crate::traffic::ResponseData {
+                    status_code: 502,
+                    status_message: Some(format!(
+                        "Bad Gateway (SOCKS5 connect failed: {})",
+                        reply.as_str()
+                    )),
+                    headers: std::collections::HashMap::new(),
+                    raw_headers: Vec::new(),
+                    body: Some(
+                        format!(
+                            "SOCKS5 CONNECT to {} failed.\n\nError: {}\n\n\
+                             The target was unreachable. SOCKS5 tunnels the \
+                             connection directly; the request/response contents \
+                             are not inspected.",
+                            target_addr, e
+                        )
+                        .into_bytes(),
+                    ),
+                    content_type: Some("text/plain".to_string()),
+                    duration_ms: 0,
+                    http_version: Some("SOCKS5".to_string()),
+                    timing: None,
+                };
+                let _ = traffic_store.store_response(&entry.id, &resp).await;
+                entry.response = Some(resp);
                 let _ = traffic_tx.send(entry);
                 return Err(Error::Proxy(format!("SOCKS5 connect failed: {}", e)));
             }
@@ -705,24 +767,21 @@ pub async fn handle_socks5_connection(
                 let _ = client_socket
                     .write_all(&build_connect_reply(SocksReply::TtlExpired, None))
                     .await;
-                let _ = traffic_store
-                    .store_response(
-                        &entry.id,
-                        &crate::traffic::ResponseData {
-                            status_code: 504,
-                            status_message: Some("Gateway Timeout (SOCKS5)".to_string()),
-                            headers: std::collections::HashMap::new(),
-                            body: Some(
-                                format!("SOCKS5 CONNECT to {} timed out (30s).", target_addr)
-                                    .into_bytes(),
-                            ),
-                            content_type: Some("text/plain".to_string()),
-                            duration_ms: 30000,
-                            http_version: Some("SOCKS5".to_string()),
-                            timing: None,
-                        },
-                    )
-                    .await;
+                let resp = crate::traffic::ResponseData {
+                    status_code: 504,
+                    status_message: Some("Gateway Timeout (SOCKS5)".to_string()),
+                    headers: std::collections::HashMap::new(),
+                    raw_headers: Vec::new(),
+                    body: Some(
+                        format!("SOCKS5 CONNECT to {} timed out (30s).", target_addr).into_bytes(),
+                    ),
+                    content_type: Some("text/plain".to_string()),
+                    duration_ms: 30000,
+                    http_version: Some("SOCKS5".to_string()),
+                    timing: None,
+                };
+                let _ = traffic_store.store_response(&entry.id, &resp).await;
+                entry.response = Some(resp);
                 let _ = traffic_tx.send(entry);
                 return Err(Error::Proxy("SOCKS5 connect timeout".into()));
             }
@@ -735,30 +794,28 @@ pub async fn handle_socks5_connection(
         .await
         .map_err(|e| Error::Proxy(format!("Failed to write SOCKS5 success reply: {}", e)))?;
 
-    let _ = traffic_store
-        .store_response(
-            &entry.id,
-            &crate::traffic::ResponseData {
-                status_code: 200,
-                status_message: Some("Connection Established (SOCKS5)".to_string()),
-                headers: std::collections::HashMap::new(),
-                body: Some(
-                    format!(
-                        "SOCKS5 tunnel established to {}.\n\n\
-                     The connection is relayed as a blind TCP tunnel. Request and \
-                     response contents are not inspected. To intercept HTTPS, use \
-                     the HTTP proxy port with CONNECT instead.",
-                        target_addr
-                    )
-                    .into_bytes(),
-                ),
-                content_type: Some("text/plain".to_string()),
-                duration_ms: 0,
-                http_version: Some("SOCKS5".to_string()),
-                timing: None,
-            },
-        )
-        .await;
+    let resp = crate::traffic::ResponseData {
+        status_code: 200,
+        status_message: Some("Connection Established (SOCKS5)".to_string()),
+        headers: std::collections::HashMap::new(),
+        raw_headers: Vec::new(),
+        body: Some(
+            format!(
+                "SOCKS5 tunnel established to {}.\n\n\
+                 The connection is relayed as a blind TCP tunnel. Request and \
+                 response contents are not inspected. To intercept HTTPS, use \
+                 the HTTP proxy port with CONNECT instead.",
+                target_addr
+            )
+            .into_bytes(),
+        ),
+        content_type: Some("text/plain".to_string()),
+        duration_ms: 0,
+        http_version: Some("SOCKS5".to_string()),
+        timing: None,
+    };
+    let _ = traffic_store.store_response(&entry.id, &resp).await;
+    entry.response = Some(resp);
     let _ = traffic_tx.send(entry);
 
     relay(client_socket, upstream_socket).await;
@@ -766,23 +823,25 @@ pub async fn handle_socks5_connection(
 }
 
 /// Bidirectional byte relay between client and upstream, mirroring the
-/// passthrough tunnel in the proxy engine. Both directions run concurrently
-/// with a generous timeout; the relay ends when either side closes or errors.
+/// passthrough tunnel in the proxy engine. Uses per-read idle timeouts so
+/// active long-lived tunnels stay open until either side closes or goes idle.
 async fn relay(mut client: TcpStream, mut upstream: TcpStream) {
+    const RELAY_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
     let (mut client_rx, mut client_tx) = client.split();
     let (mut upstream_rx, mut upstream_tx) = upstream.split();
 
     let client_to_upstream = async {
         let mut buf = vec![0u8; 8192];
         loop {
-            match client_rx.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
+            match tokio::time::timeout(RELAY_IDLE_TIMEOUT, client_rx.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
                     if upstream_tx.write_all(&buf[..n]).await.is_err() {
                         break;
                     }
                 }
-                Err(_) => break,
+                Ok(Err(_)) | Err(_) => break,
             }
         }
         let _ = upstream_tx.shutdown().await;
@@ -791,24 +850,20 @@ async fn relay(mut client: TcpStream, mut upstream: TcpStream) {
     let upstream_to_client = async {
         let mut buf = vec![0u8; 8192];
         loop {
-            match upstream_rx.read(&mut buf).await {
-                Ok(0) => break,
-                Ok(n) => {
+            match tokio::time::timeout(RELAY_IDLE_TIMEOUT, upstream_rx.read(&mut buf)).await {
+                Ok(Ok(0)) => break,
+                Ok(Ok(n)) => {
                     if client_tx.write_all(&buf[..n]).await.is_err() {
                         break;
                     }
                 }
-                Err(_) => break,
+                Ok(Err(_)) | Err(_) => break,
             }
         }
         let _ = client_tx.shutdown().await;
     };
 
-    tokio::try_join!(
-        tokio::time::timeout(Duration::from_secs(300), client_to_upstream),
-        tokio::time::timeout(Duration::from_secs(300), upstream_to_client),
-    )
-    .ok();
+    let _ = tokio::join!(client_to_upstream, upstream_to_client);
 }
 
 /// Map a `std::io::Error` from `TcpStream::connect` to a SOCKS5 reply code

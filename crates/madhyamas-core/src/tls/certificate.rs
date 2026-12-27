@@ -19,10 +19,9 @@ pub struct CertificateManager {
     ca_cert_pem: Vec<u8>,
     /// CA private key in PEM format
     ca_key_pem: Vec<u8>,
-    /// CA key pair for signing
-    ca_key_pair: KeyPair,
-    /// CA certificate params for creating issuer
-    ca_params: CertificateParams,
+    /// Parsed/constructed CA issuer (preserves custom Subject DN & key usages
+    /// when loading an existing shared CA certificate from disk).
+    ca_issuer: Issuer<'static, KeyPair>,
     /// Cached leaf certificates by hostname (with creation timestamp)
     cache: RwLock<HashMap<String, CachedCert>>,
     /// Path to store certificates
@@ -54,44 +53,29 @@ impl CertificateManager {
         let ca_cert_path = Path::new(cert_path).join("madhyamas-ca.pem");
         let ca_key_path = Path::new(cert_path).join("madhyamas-ca-key.pem");
 
-        let (ca_cert_pem, ca_key_pem, ca_key_pair, ca_params) =
-            if ca_cert_path.exists() && ca_key_path.exists() {
-                // Load existing CA
-                info!("Loading existing CA certificate");
-                Self::load_ca(&ca_cert_path, &ca_key_path).await?
-            } else {
-                // Generate new CA
-                info!("Generating new CA certificate");
-                let (cert_pem, key_pem, key_pair, params) = Self::generate_ca()?;
+        let (ca_cert_pem, ca_key_pem, ca_issuer) = if ca_cert_path.exists() && ca_key_path.exists()
+        {
+            // Load existing CA
+            info!("Loading existing CA certificate");
+            Self::load_ca(&ca_cert_path, &ca_key_path).await?
+        } else {
+            // Generate new CA
+            info!("Generating new CA certificate");
+            let (cert_pem, key_pem, issuer) = Self::generate_ca()?;
 
-                // Save CA to disk
-                fs::write(&ca_cert_path, &cert_pem)
-                    .await
-                    .map_err(|e| Error::Certificate(format!("Failed to write CA cert: {}", e)))?;
-                fs::write(&ca_key_path, &key_pem)
-                    .await
-                    .map_err(|e| Error::Certificate(format!("Failed to write CA key: {}", e)))?;
+            // Save CA to disk (create key with 0600 before writing secret material).
+            fs::write(&ca_cert_path, &cert_pem)
+                .await
+                .map_err(|e| Error::Certificate(format!("Failed to write CA cert: {}", e)))?;
+            write_private_key_file(&ca_key_path, &key_pem).await?;
 
-                // Set CA key permissions to 0600 (owner read/write only)
-                #[cfg(unix)]
-                {
-                    use std::os::unix::fs::PermissionsExt;
-                    let perms = std::fs::Permissions::from_mode(0o600);
-                    tokio::fs::set_permissions(&ca_key_path, perms)
-                        .await
-                        .map_err(|e| {
-                            Error::Certificate(format!("Failed to set CA key permissions: {}", e))
-                        })?;
-                }
-
-                (cert_pem, key_pem, key_pair, params)
-            };
+            (cert_pem, key_pem, issuer)
+        };
 
         Ok(Arc::new(Self {
             ca_cert_pem,
             ca_key_pem,
-            ca_key_pair,
-            ca_params,
+            ca_issuer,
             cache: RwLock::new(HashMap::new()),
             cert_path: cert_path.to_string(),
             max_cache_size: 10_000,
@@ -123,13 +107,11 @@ impl CertificateManager {
                 let key_p = Path::new(key_file);
                 if cert_p.exists() && key_p.exists() {
                     info!("Loading shared CA certificate from {}", cert_file);
-                    let (ca_cert_pem, ca_key_pem, ca_key_pair, ca_params) =
-                        Self::load_ca(cert_p, key_p).await?;
+                    let (ca_cert_pem, ca_key_pem, ca_issuer) = Self::load_ca(cert_p, key_p).await?;
                     return Ok(Arc::new(Self {
                         ca_cert_pem,
                         ca_key_pem,
-                        ca_key_pair,
-                        ca_params,
+                        ca_issuer,
                         cache: RwLock::new(HashMap::new()),
                         cert_path: cert_path.to_string(),
                         max_cache_size: 10_000,
@@ -138,13 +120,12 @@ impl CertificateManager {
                 }
                 // Files don't exist yet — generate a new CA and write it.
                 info!("Generating new CA certificate at {}", cert_file);
-                let (cert_pem, key_pem, key_pair, params) = Self::generate_ca()?;
+                let (cert_pem, key_pem, issuer) = Self::generate_ca()?;
                 Self::save_ca(cert_p, key_p, &cert_pem, &key_pem).await?;
                 Ok(Arc::new(Self {
                     ca_cert_pem: cert_pem,
                     ca_key_pem: key_pem,
-                    ca_key_pair: key_pair,
-                    ca_params: params,
+                    ca_issuer: issuer,
                     cache: RwLock::new(HashMap::new()),
                     cert_path: cert_path.to_string(),
                     max_cache_size: 10_000,
@@ -177,27 +158,16 @@ impl CertificateManager {
         fs::write(cert_path, cert_pem)
             .await
             .map_err(|e| Error::Certificate(format!("Failed to write CA cert: {}", e)))?;
-        fs::write(key_path, key_pem)
-            .await
-            .map_err(|e| Error::Certificate(format!("Failed to write CA key: {}", e)))?;
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let perms = std::fs::Permissions::from_mode(0o600);
-            tokio::fs::set_permissions(key_path, perms)
-                .await
-                .map_err(|e| {
-                    Error::Certificate(format!("Failed to set CA key permissions: {}", e))
-                })?;
-        }
+        write_private_key_file(key_path, key_pem).await?;
         Ok(())
     }
 
-    /// Load existing CA certificate
+    /// Load existing CA certificate, preserving its actual Subject DN, key
+    /// usages, and key identifier method via `rcgen::Issuer::from_ca_cert_pem`.
     async fn load_ca(
         cert_path: &Path,
         key_path: &Path,
-    ) -> crate::Result<(Vec<u8>, Vec<u8>, KeyPair, CertificateParams)> {
+    ) -> crate::Result<(Vec<u8>, Vec<u8>, Issuer<'static, KeyPair>)> {
         let cert_pem = fs::read(cert_path)
             .await
             .map_err(|e| Error::Certificate(format!("Failed to read CA cert: {}", e)))?;
@@ -205,26 +175,22 @@ impl CertificateManager {
             .await
             .map_err(|e| Error::Certificate(format!("Failed to read CA key: {}", e)))?;
 
-        let key_pair = KeyPair::from_pem(&String::from_utf8_lossy(&key_pem))
+        let cert_pem_str = std::str::from_utf8(&cert_pem)
+            .map_err(|e| Error::Certificate(format!("CA cert is not valid UTF-8 PEM: {}", e)))?;
+        let key_pem_str = std::str::from_utf8(&key_pem)
+            .map_err(|e| Error::Certificate(format!("CA key is not valid UTF-8 PEM: {}", e)))?;
+
+        let key_pair = KeyPair::from_pem(key_pem_str)
             .map_err(|e| Error::Certificate(format!("Failed to parse CA key: {}", e)))?;
 
-        // Regenerate CA certificate params
-        let mut params = CertificateParams::default();
-        let mut dn = DistinguishedName::new();
-        dn.push(DnType::OrganizationName, Self::ORG_NAME);
-        dn.push(DnType::CommonName, "Madhyamas Root CA");
-        params.distinguished_name = dn;
-        params.is_ca = rcgen::IsCa::Ca(rcgen::BasicConstraints::Unconstrained);
-        params.key_usages = vec![
-            rcgen::KeyUsagePurpose::KeyCertSign,
-            rcgen::KeyUsagePurpose::CrlSign,
-        ];
+        let issuer = Issuer::from_ca_cert_pem(cert_pem_str, key_pair)
+            .map_err(|e| Error::Certificate(format!("Failed to parse CA certificate: {}", e)))?;
 
-        Ok((cert_pem, key_pem, key_pair, params))
+        Ok((cert_pem, key_pem, issuer))
     }
 
     /// Generate a new CA certificate
-    fn generate_ca() -> crate::Result<(Vec<u8>, Vec<u8>, KeyPair, CertificateParams)> {
+    fn generate_ca() -> crate::Result<(Vec<u8>, Vec<u8>, Issuer<'static, KeyPair>)> {
         let mut params = CertificateParams::default();
         let mut dn = DistinguishedName::new();
         dn.push(DnType::OrganizationName, Self::ORG_NAME);
@@ -244,12 +210,11 @@ impl CertificateManager {
             .self_signed(&key_pair)
             .map_err(|e| Error::Certificate(format!("Failed to create CA cert: {}", e)))?;
 
-        Ok((
-            cert.pem().into_bytes(),
-            key_pair.serialize_pem().into_bytes(),
-            key_pair,
-            params,
-        ))
+        let cert_pem = cert.pem().into_bytes();
+        let key_pem = key_pair.serialize_pem().into_bytes();
+        let issuer = Issuer::new(params, key_pair);
+
+        Ok((cert_pem, key_pem, issuer))
     }
 
     /// Get the CA certificate in PEM format
@@ -262,6 +227,7 @@ impl CertificateManager {
     /// Uses an LRU-style cache with a configurable max size (default 10K entries)
     /// and TTL (default 24h). Expired entries are evicted on access.
     pub fn generate_cert_for_host(&self, hostname: &str) -> crate::Result<GeneratedCert> {
+        let hostname = crate::proxy::engine::strip_ipv6_brackets(hostname);
         // Check cache first (with TTL check)
         {
             let cache = self.cache.read();
@@ -291,20 +257,26 @@ impl CertificateManager {
             rcgen::ExtendedKeyUsagePurpose::ClientAuth,
         ];
 
-        // Add subject alternative names
-        params.subject_alt_names =
-            vec![rcgen::SanType::DnsName(hostname.try_into().map_err(
-                |e| Error::Certificate(format!("Invalid hostname: {:?}", e)),
-            )?)];
+        // Add subject alternative names: emit `SanType::IpAddress` for IP
+        // literals (IPv4/IPv6) and `SanType::DnsName` for DNS hostnames.
+        let san = if let Ok(ip) = hostname.parse::<std::net::IpAddr>() {
+            rcgen::SanType::IpAddress(ip)
+        } else {
+            rcgen::SanType::DnsName(
+                hostname
+                    .try_into()
+                    .map_err(|e| Error::Certificate(format!("Invalid hostname: {:?}", e)))?,
+            )
+        };
+        params.subject_alt_names = vec![san];
 
         // Generate key pair for this certificate
         let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256)
             .map_err(|e| Error::Certificate(format!("Failed to generate key pair: {}", e)))?;
 
         // Sign with CA
-        let issuer = Issuer::from_params(&self.ca_params, &self.ca_key_pair);
         let cert = params
-            .signed_by(&key_pair, &issuer)
+            .signed_by(&key_pair, &self.ca_issuer)
             .map_err(|e| Error::Certificate(format!("Failed to sign cert: {}", e)))?;
 
         let generated = GeneratedCert {
@@ -362,6 +334,46 @@ impl CertificateManager {
     fn ca_key_pem(&self) -> &[u8] {
         &self.ca_key_pem
     }
+}
+
+/// Write a PEM private key file with restrictive permissions (`0600` on Unix)
+/// applied at file creation time so the key is never world-readable.
+async fn write_private_key_file(path: &Path, key_pem: &[u8]) -> crate::Result<()> {
+    use tokio::io::AsyncWriteExt;
+    #[cfg(unix)]
+    let mut file = {
+        let mut opts = tokio::fs::OpenOptions::new();
+        opts.write(true).create(true).truncate(true).mode(0o600);
+        opts.open(path)
+            .await
+            .map_err(|e| Error::Certificate(format!("Failed to create CA key file: {}", e)))?
+    };
+    #[cfg(not(unix))]
+    let mut file = tokio::fs::OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(path)
+        .await
+        .map_err(|e| Error::Certificate(format!("Failed to create CA key file: {}", e)))?;
+
+    file.write_all(key_pem)
+        .await
+        .map_err(|e| Error::Certificate(format!("Failed to write CA key: {}", e)))?;
+    file.flush()
+        .await
+        .map_err(|e| Error::Certificate(format!("Failed to flush CA key: {}", e)))?;
+
+    // If the file already existed with looser permissions, tighten them now.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let perms = std::fs::Permissions::from_mode(0o600);
+        tokio::fs::set_permissions(path, perms)
+            .await
+            .map_err(|e| Error::Certificate(format!("Failed to set CA key permissions: {}", e)))?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

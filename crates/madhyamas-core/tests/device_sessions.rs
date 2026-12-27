@@ -358,6 +358,7 @@ async fn device_attributed_connect_tls_failure_lands_in_device_session() {
     // rustls 0.23+ needs a process-level CryptoProvider; the binary
     // installs one at startup, tests must do the same (idempotent if
     // another test already installed it).
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let store = TrafficStore::in_memory().await.expect("in-memory store");
@@ -460,6 +461,7 @@ fn traffic_entry_device_id_defaults_and_back_compatibility() {
         host: "example.com".to_string(),
         path: "/".to_string(),
         headers: HashMap::new(),
+        raw_headers: Vec::new(),
         body: None,
         content_type: None,
         http_version: None,

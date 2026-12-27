@@ -119,6 +119,7 @@ const SCHEMA_REQUESTS_MIGRATIONS: &[&str] = &[
 const SCHEMA_TRAFFIC_BODIES_STMTS: &[&str] = &[
     "CREATE TABLE IF NOT EXISTS traffic_bodies (id TEXT PRIMARY KEY, entry_id TEXT NOT NULL, body_type TEXT NOT NULL, body BYTEA NOT NULL, size BIGINT NOT NULL, compressed BOOLEAN NOT NULL DEFAULT FALSE, storage_type TEXT NOT NULL DEFAULT 'toast', created_at BIGINT NOT NULL)",
     "CREATE INDEX IF NOT EXISTS idx_traffic_bodies_entry ON traffic_bodies(entry_id)",
+    "CREATE UNIQUE INDEX IF NOT EXISTS idx_traffic_bodies_entry_type ON traffic_bodies(entry_id, body_type)",
     "ALTER TABLE traffic_bodies ADD COLUMN IF NOT EXISTS storage_type TEXT NOT NULL DEFAULT 'toast'",
 ];
 
@@ -217,7 +218,7 @@ impl PostgresTrafficStore {
         store.ensure_session().await?;
 
         // Phase 10b.1: enable write batching by default for PostgreSQL.
-        let batcher = WriteBatcher::new(store.clone());
+        let batcher = WriteBatcher::new();
         *store.write_batcher.write() = Some(batcher);
 
         Ok(store)
@@ -263,44 +264,50 @@ impl PostgresTrafficStore {
             .execute(&mut *tx)
             .await?;
 
-        for stmt in SCHEMA_CORE_STMTS {
-            if let Err(e) = sqlx::query(stmt).execute(&mut *tx).await {
-                // Log and continue — the table likely already exists
-                // (created by a concurrent instance).
-                tracing::debug!("Schema DDL (best-effort): {}", e);
+        // Execute best-effort DDL inside SAVEPOINTs so a single failure (e.g.
+        // insufficient privilege for `CREATE EXTENSION pg_trgm`) does not
+        // poison the transaction with 25P02 and roll back core tables.
+        async fn exec_best_effort(
+            tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+            stmt: &str,
+            label: &str,
+        ) {
+            let _ = sqlx::query("SAVEPOINT ddl_sp").execute(&mut **tx).await;
+            match sqlx::query(stmt).execute(&mut **tx).await {
+                Ok(_) => {
+                    let _ = sqlx::query("RELEASE SAVEPOINT ddl_sp")
+                        .execute(&mut **tx)
+                        .await;
+                }
+                Err(e) => {
+                    let _ = sqlx::query("ROLLBACK TO SAVEPOINT ddl_sp")
+                        .execute(&mut **tx)
+                        .await;
+                    let _ = sqlx::query("RELEASE SAVEPOINT ddl_sp")
+                        .execute(&mut **tx)
+                        .await;
+                    tracing::debug!("{} (best-effort): {}", label, e);
+                }
             }
         }
-        // Column migrations for pre-existing `requests` tables (best-effort,
-        // same policy as the core DDL above).
+
+        for stmt in SCHEMA_CORE_STMTS {
+            exec_best_effort(&mut tx, stmt, "Schema DDL").await;
+        }
         for stmt in SCHEMA_REQUESTS_MIGRATIONS {
-            if let Err(e) = sqlx::query(stmt).execute(&mut *tx).await {
-                tracing::debug!("Requests column migration (best-effort): {}", e);
-            }
+            exec_best_effort(&mut tx, stmt, "Requests column migration").await;
         }
         for stmt in SCHEMA_TRAFFIC_BODIES_STMTS {
-            if let Err(e) = sqlx::query(stmt).execute(&mut *tx).await {
-                tracing::debug!("traffic_bodies DDL (best-effort): {}", e);
-            }
+            exec_best_effort(&mut tx, stmt, "traffic_bodies DDL").await;
         }
-        // Optimized indexes (GIN/BRIN/trigram) — best-effort: if the
-        // extension or index creation fails (e.g. insufficient privileges),
-        // log a warning and continue. The core tables still work.
         for stmt in SCHEMA_OPTIMIZED_STMTS {
-            if let Err(e) = sqlx::query(stmt).execute(&mut *tx).await {
-                tracing::debug!("Optimized index DDL (best-effort): {}", e);
-            }
+            exec_best_effort(&mut tx, stmt, "Optimized index DDL").await;
         }
-        // Autovacuum tuning (Phase 10a.6) — best-effort.
         for stmt in SCHEMA_AUTOVACUUM_STMTS {
-            if let Err(e) = sqlx::query(stmt).execute(&mut *tx).await {
-                tracing::debug!("Autovacuum tuning (best-effort): {}", e);
-            }
+            exec_best_effort(&mut tx, stmt, "Autovacuum tuning").await;
         }
-        // Partitioning DDL is documented but not executed by default.
         for stmt in SCHEMA_PARTITIONING_STMTS {
-            if let Err(e) = sqlx::query(stmt).execute(&mut *tx).await {
-                tracing::debug!("Partitioning DDL (best-effort): {}", e);
-            }
+            exec_best_effort(&mut tx, stmt, "Partitioning DDL").await;
         }
 
         tx.commit().await?;
@@ -440,7 +447,15 @@ impl PostgresTrafficStore {
         .fetch_one(self.read_pool())
         .await
         .unwrap_or(0);
-        Ok((req_size + resp_size) as usize)
+        let tiered_size: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(size), 0) FROM traffic_bodies WHERE entry_id IN \
+             (SELECT id FROM requests WHERE session_id = $1)",
+        )
+        .bind(&session_id)
+        .fetch_one(self.read_pool())
+        .await
+        .unwrap_or(0);
+        Ok((req_size + resp_size + tiered_size) as usize)
     }
 
     /// Prune the oldest `count` entries from the current session.
@@ -547,6 +562,16 @@ impl PostgresTrafficStore {
             .map(|i| format!("${i}"))
             .collect::<Vec<_>>()
             .join(",");
+        let delete_bodies_sql = format!(
+            "DELETE FROM traffic_bodies WHERE entry_id IN ({})",
+            placeholders
+        );
+        let mut qb = sqlx::query(&delete_bodies_sql);
+        for id in &pruned_ids {
+            qb = qb.bind(id);
+        }
+        let _ = qb.execute(&mut *tx).await;
+
         let delete_responses_sql = format!(
             "DELETE FROM responses WHERE request_id IN ({})",
             placeholders
@@ -616,19 +641,29 @@ impl PostgresTrafficStore {
         .fetch_one(&mut *tx)
         .await
         .unwrap_or(0);
-        let mut total = (req_size + resp_size) as usize;
+        let tiered_size: i64 = sqlx::query_scalar(
+            "SELECT COALESCE(SUM(size), 0) FROM traffic_bodies WHERE entry_id IN \
+             (SELECT id FROM requests WHERE session_id = $1)",
+        )
+        .bind(&session_id)
+        .fetch_one(&mut *tx)
+        .await
+        .unwrap_or(0);
+        let mut total = (req_size + resp_size + tiered_size) as usize;
 
         if total <= max {
             tx.commit().await?;
             return Ok(());
         }
 
-        // Gather oldest entries with their body sizes so we can prune just
-        // enough to get under the limit — all within the locked transaction.
+        // Gather oldest entries with their inline + tiered body sizes so we
+        // prune just enough to get under the limit.
         let entries: Vec<(String, i64)> = sqlx::query(
             "SELECT r.id, \
              COALESCE(LENGTH(r.body), 0) + COALESCE(\
                (SELECT LENGTH(rs.body) FROM responses rs WHERE rs.request_id = r.id), 0\
+             ) + COALESCE(\
+               (SELECT SUM(tb.size) FROM traffic_bodies tb WHERE tb.entry_id = r.id), 0\
              ) AS entry_size \
              FROM requests r WHERE r.session_id = $1 \
              ORDER BY r.timestamp ASC",
@@ -658,6 +693,16 @@ impl PostgresTrafficStore {
                 .map(|i| format!("${i}"))
                 .collect::<Vec<_>>()
                 .join(",");
+            let delete_bodies_sql = format!(
+                "DELETE FROM traffic_bodies WHERE entry_id IN ({})",
+                placeholders
+            );
+            let mut qb = sqlx::query(&delete_bodies_sql);
+            for id in &to_prune {
+                qb = qb.bind(id);
+            }
+            let _ = qb.execute(&mut *tx).await;
+
             let delete_responses_sql = format!(
                 "DELETE FROM responses WHERE request_id IN ({})",
                 placeholders
@@ -754,7 +799,10 @@ impl PostgresTrafficStore {
         let now = Utc::now().timestamp();
         sqlx::query(
             "INSERT INTO traffic_bodies (id, entry_id, body_type, body, size, compressed, storage_type, created_at) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8)",
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8) \
+             ON CONFLICT (entry_id, body_type) DO UPDATE SET \
+                body = EXCLUDED.body, size = EXCLUDED.size, compressed = EXCLUDED.compressed, \
+                storage_type = EXCLUDED.storage_type, created_at = EXCLUDED.created_at",
         )
         .bind(&body_id)
         .bind(entry_id)
@@ -803,7 +851,10 @@ impl TrafficStoreBackend for PostgresTrafficStore {
         if self.is_host_ignored(&entry.request.host) {
             return Ok(());
         }
-        let headers = serde_json::to_string(&entry.request.headers).unwrap_or_default();
+        let headers = crate::traffic::serialize_headers_for_storage(
+            &entry.request.headers,
+            &entry.request.raw_headers,
+        );
         let clamped_body = if self.capture_request_bodies.load(Ordering::Relaxed) {
             self.clamp_body(&entry.request.body)
         } else {
@@ -900,7 +951,8 @@ impl TrafficStoreBackend for PostgresTrafficStore {
         if !self.capture_enabled.load(Ordering::Relaxed) {
             return Ok(());
         }
-        let headers = serde_json::to_string(&response.headers).unwrap_or_default();
+        let headers =
+            crate::traffic::serialize_headers_for_storage(&response.headers, &response.raw_headers);
         let clamped_body = if self.capture_response_bodies.load(Ordering::Relaxed) {
             self.clamp_body(&response.body)
         } else {
@@ -1117,29 +1169,51 @@ impl TrafficStoreBackend for PostgresTrafficStore {
             .fetch_all(self.read_pool())
             .await?;
 
-        // Phase 10a.1: if bodies were omitted from the inline columns
-        // (tiered storage), fetch them from traffic_bodies. This only
-        // runs when include_bodies is true and the inline body is NULL.
+        // Phase 10a.1: batch-fetch tiered bodies in one query (avoids 2*N N+1
+        // round-trips) for entries whose inline body column is NULL.
         if include_bodies {
-            let mut entries: Vec<TrafficEntry> = Vec::with_capacity(rows.len());
-            for row in rows {
-                let mut entry = row_to_entry(row);
-                // Fetch tiered request body if inline is NULL.
-                if entry.request.body.is_none() {
-                    if let Ok(Some(body)) = self.fetch_tiered_body(&entry.id, "request").await {
-                        entry.request.body = Some(body);
+            let mut entries: Vec<TrafficEntry> = rows.into_iter().map(row_to_entry).collect();
+            let missing_ids: Vec<String> = entries
+                .iter()
+                .filter(|e| {
+                    e.request.body.is_none()
+                        || e.response.as_ref().is_some_and(|r| r.body.is_none())
+                })
+                .map(|e| e.id.clone())
+                .collect();
+            if !missing_ids.is_empty() {
+                let tiered_rows: Vec<(String, String, Vec<u8>, bool)> = sqlx::query_as(
+                    "SELECT entry_id, body_type, body, compressed \
+                     FROM traffic_bodies WHERE entry_id = ANY($1)",
+                )
+                .bind(&missing_ids)
+                .fetch_all(self.read_pool())
+                .await
+                .unwrap_or_default();
+                let mut body_map: std::collections::HashMap<(String, String), Vec<u8>> =
+                    std::collections::HashMap::with_capacity(tiered_rows.len());
+                for (entry_id, body_type, raw, compressed) in tiered_rows {
+                    if let Ok(decompressed) = decompress_body(&raw, compressed) {
+                        body_map.insert((entry_id, body_type), decompressed);
                     }
                 }
-                // Fetch tiered response body if inline is NULL.
-                if let Some(ref mut response) = entry.response {
-                    if response.body.is_none() {
-                        if let Ok(Some(body)) = self.fetch_tiered_body(&entry.id, "response").await
+                for entry in &mut entries {
+                    if entry.request.body.is_none() {
+                        if let Some(b) = body_map.remove(&(entry.id.clone(), "request".to_string()))
                         {
-                            response.body = Some(body);
+                            entry.request.body = Some(b);
+                        }
+                    }
+                    if let Some(ref mut response) = entry.response {
+                        if response.body.is_none() {
+                            if let Some(b) =
+                                body_map.remove(&(entry.id.clone(), "response".to_string()))
+                            {
+                                response.body = Some(b);
+                            }
                         }
                     }
                 }
-                entries.push(entry);
             }
             Ok(entries)
         } else {
@@ -1205,6 +1279,13 @@ impl TrafficStoreBackend for PostgresTrafficStore {
 
     async fn clear_traffic(&self) -> crate::Result<()> {
         let session_id = self.current_session_id.lock().clone();
+
+        let _ = sqlx::query(
+            "DELETE FROM traffic_bodies WHERE entry_id IN (SELECT id FROM requests WHERE session_id = $1)",
+        )
+        .bind(&session_id)
+        .execute(&self.pool)
+        .await;
 
         sqlx::query(
             "DELETE FROM responses WHERE request_id IN (SELECT id FROM requests WHERE session_id = $1)",
@@ -1297,23 +1378,55 @@ impl TrafficStoreBackend for PostgresTrafficStore {
                             "method": entry.request.method.to_string(),
                             "url": entry.request.url,
                             "httpVersion": entry.request.http_version_label(),
-                            "headers": entry.request.headers.iter().map(|(k, v)| {
+                            "headers": entry.request.header_pairs().into_iter().map(|(k, v)| {
                                 serde_json::json!({"name": k, "value": v})
                             }).collect::<Vec<_>>(),
                             "bodySize": entry.request.body.as_ref().map(|b| b.len()).unwrap_or(0),
+                            "postData": entry.request.body.as_ref().filter(|b| !b.is_empty()).map(|b| {
+                                let mime = entry.request.content_type.clone().unwrap_or_default();
+                                match std::str::from_utf8(b) {
+                                    Ok(text) => serde_json::json!({
+                                        "mimeType": mime,
+                                        "text": text,
+                                    }),
+                                    Err(_) => {
+                                        use base64::Engine;
+                                        serde_json::json!({
+                                            "mimeType": mime,
+                                            "text": base64::engine::general_purpose::STANDARD.encode(b),
+                                            "encoding": "base64",
+                                        })
+                                    }
+                                }
+                            }),
                         },
                         "response": entry.response.as_ref().map(|resp| {
+                            let mut content = serde_json::json!({
+                                "size": resp.body.as_ref().map(|b| b.len()).unwrap_or(0),
+                                "mimeType": resp.content_type.clone().unwrap_or_default(),
+                            });
+                            if let Some(body) = resp.body.as_ref().filter(|b| !b.is_empty()) {
+                                match std::str::from_utf8(body) {
+                                    Ok(text) => {
+                                        content["text"] = serde_json::json!(text);
+                                    }
+                                    Err(_) => {
+                                        use base64::Engine;
+                                        content["text"] = serde_json::json!(
+                                            base64::engine::general_purpose::STANDARD.encode(body)
+                                        );
+                                        content["encoding"] = serde_json::json!("base64");
+                                    }
+                                }
+                            }
                             serde_json::json!({
                                 "status": resp.status_code,
                                 "statusText": resp.status_message.clone().unwrap_or_default(),
                                 "httpVersion": resp.http_version_label(),
-                                "headers": resp.headers.iter().map(|(k, v)| {
+                                "headers": resp.header_pairs().into_iter().map(|(k, v)| {
                                     serde_json::json!({"name": k, "value": v})
                                 }).collect::<Vec<_>>(),
-                                "content": {
-                                    "size": resp.body.as_ref().map(|b| b.len()).unwrap_or(0),
-                                    "mimeType": resp.content_type.clone().unwrap_or_default(),
-                                }
+                                "content": content,
                             })
                         }).unwrap_or(serde_json::json!(null)),
                         "time": entry.response.as_ref().map(|r| r.duration_ms).unwrap_or(0),
@@ -1430,6 +1543,13 @@ impl TrafficStoreBackend for PostgresTrafficStore {
     }
 
     async fn delete_session(&self, session_id: &str) -> crate::Result<()> {
+        let _ = sqlx::query(
+            "DELETE FROM traffic_bodies WHERE entry_id IN (SELECT id FROM requests WHERE session_id = $1)",
+        )
+        .bind(session_id)
+        .execute(&self.pool)
+        .await;
+
         sqlx::query(
             "DELETE FROM responses WHERE request_id IN (SELECT id FROM requests WHERE session_id = $1)",
         )
@@ -1765,10 +1885,10 @@ struct TrafficRow {
 
 /// Convert a [`TrafficRow`] into a [`TrafficEntry`].
 fn row_to_entry(row: TrafficRow) -> TrafficEntry {
-    let headers: HashMap<String, String> = row
+    let (headers, raw_headers) = row
         .headers
         .as_deref()
-        .and_then(|h| serde_json::from_str(h).ok())
+        .map(crate::traffic::deserialize_headers_from_storage)
         .unwrap_or_default();
 
     let request = RequestData {
@@ -1780,16 +1900,17 @@ fn row_to_entry(row: TrafficRow) -> TrafficEntry {
         host: row.host,
         path: row.path,
         headers,
+        raw_headers,
         body: row.body,
         content_type: row.content_type,
         http_version: row.http_version,
     };
 
     let response = row.status_code.map(|code| {
-        let resp_headers: HashMap<String, String> = row
+        let (resp_headers, resp_raw_headers) = row
             .resp_headers
-            .as_ref()
-            .and_then(|h| serde_json::from_str(h).ok())
+            .as_deref()
+            .map(crate::traffic::deserialize_headers_from_storage)
             .unwrap_or_default();
 
         let timing = row
@@ -1801,6 +1922,7 @@ fn row_to_entry(row: TrafficRow) -> TrafficEntry {
             status_code: code as u16,
             status_message: row.status_message,
             headers: resp_headers,
+            raw_headers: resp_raw_headers,
             body: row.resp_body,
             content_type: row.resp_content_type,
             duration_ms: row.duration_ms.unwrap_or(0) as u64,
@@ -1862,6 +1984,16 @@ async fn delete_requests_and_responses(pool: &PgPool, ids: &[String]) -> crate::
         .map(|i| format!("${i}"))
         .collect::<Vec<_>>()
         .join(",");
+
+    let delete_bodies_sql = format!(
+        "DELETE FROM traffic_bodies WHERE entry_id IN ({})",
+        placeholders
+    );
+    let mut qb = sqlx::query(&delete_bodies_sql);
+    for id in ids {
+        qb = qb.bind(id);
+    }
+    let _ = qb.execute(pool).await;
 
     let delete_responses_sql = format!(
         "DELETE FROM responses WHERE request_id IN ({})",
@@ -1927,11 +2059,11 @@ pub struct WriteBatcher {
 }
 
 impl WriteBatcher {
-    /// Create a new write batcher for the given store. Spawns a
-    /// background task that drains the channel and flushes periodically.
-    fn new(store: Arc<PostgresTrafficStore>) -> Arc<Self> {
+    /// Create a new write batcher. Does not retain an `Arc<PostgresTrafficStore>`
+    /// so no reference cycle keeps the store alive forever.
+    fn new() -> Arc<Self> {
         let (sender, receiver) = tokio::sync::mpsc::unbounded_channel::<BatchOp>();
-        let handle = tokio::spawn(batch_flush_loop(receiver, store));
+        let handle = tokio::spawn(batch_flush_loop(receiver));
         Arc::new(Self {
             sender,
             _handle: handle,
@@ -1950,10 +2082,7 @@ impl WriteBatcher {
 }
 
 /// Background flush loop for the write batcher.
-async fn batch_flush_loop(
-    mut receiver: tokio::sync::mpsc::UnboundedReceiver<BatchOp>,
-    _store: Arc<PostgresTrafficStore>,
-) {
+async fn batch_flush_loop(mut receiver: tokio::sync::mpsc::UnboundedReceiver<BatchOp>) {
     let mut batch: Vec<BatchOp> = Vec::with_capacity(BATCH_SIZE);
     let mut interval = tokio::time::interval(BATCH_TIMEOUT);
     interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);

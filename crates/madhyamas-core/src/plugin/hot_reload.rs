@@ -41,7 +41,7 @@ const WATCHED_FILENAMES: &[&str] = &["madhyamas-plugin.toml", "madhyamas-plugin.
 pub struct HotReloader {
     manager: Arc<PluginManager>,
     watcher: Mutex<Option<RecommendedWatcher>>,
-    last_reload: Mutex<Instant>,
+    last_reload: Arc<Mutex<Instant>>,
 }
 
 impl HotReloader {
@@ -50,7 +50,7 @@ impl HotReloader {
         Self {
             manager,
             watcher: Mutex::new(None),
-            last_reload: Mutex::new(Instant::now() - DEBOUNCE * 2),
+            last_reload: Arc::new(Mutex::new(Instant::now() - DEBOUNCE * 2)),
         }
     }
 
@@ -59,20 +59,18 @@ impl HotReloader {
         let dirs = self.manager.plugin_dirs();
 
         let manager = self.manager.clone();
-        let handler = move |event: notify::Result<Event>| {
-            match event {
-                Ok(e) => {
-                    if !is_relevant_event(&e) {
-                        return;
-                    }
-                    debug!("plugin file change detected: {:?}", e.paths);
-                    // Debounce: only reload if enough time has passed.
-                    // The debounce check is done inside the reload trigger
-                    // via `should_reload()`.
+        let last_reload = self.last_reload.clone();
+        let handler = move |event: notify::Result<Event>| match event {
+            Ok(e) => {
+                if !is_relevant_event(&e) {
+                    return;
+                }
+                debug!("plugin file change detected: {:?}", e.paths);
+                if should_reload(&last_reload) {
                     trigger_reload(&manager);
                 }
-                Err(e) => warn!("plugin file watcher error: {}", e),
             }
+            Err(e) => warn!("plugin file watcher error: {}", e),
         };
 
         let mut watcher = RecommendedWatcher::new(handler, Config::default())

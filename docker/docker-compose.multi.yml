@@ -43,7 +43,7 @@ services:
       POSTGRES_USER: ${POSTGRES_USER:-madhyamas}
       POSTGRES_PASSWORD: ${POSTGRES_PASSWORD:-testpass}
     ports:
-      - "${PG_PORT:-15432}:5432"
+      - "127.0.0.1:${PG_PORT:-15432}:5432"
     volumes:
       - pg_data:/var/lib/postgresql/data
     healthcheck:
@@ -56,7 +56,7 @@ services:
   redis:
     image: redis:7-alpine
     ports:
-      - "${REDIS_PORT:-16379}:6379"
+      - "127.0.0.1:${REDIS_PORT:-16379}:6379"
     healthcheck:
       test: ["CMD", "redis-cli", "ping"]
       interval: 5s

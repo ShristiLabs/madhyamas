@@ -10,7 +10,8 @@ pub use events::{
 };
 pub use store::TrafficStore;
 pub use types::{
-    device_session_id, device_session_name, host_matches_pattern, CaptureStats, FocusHost,
-    HttpMethod, ImportResult, PaginatedTraffic, RequestData, ResponseData, ResponseTiming, Session,
-    TrafficCursor, TrafficEntry, TrafficFilter,
+    build_headers_and_raw, deserialize_headers_from_storage, device_session_id,
+    device_session_name, header_pairs, host_matches_pattern, serialize_headers_for_storage,
+    sync_raw_headers_from_map, CaptureStats, FocusHost, HttpMethod, ImportResult, PaginatedTraffic,
+    RequestData, ResponseData, ResponseTiming, Session, TrafficCursor, TrafficEntry, TrafficFilter,
 };

@@ -456,7 +456,15 @@ pub struct AuthManager {
 impl std::fmt::Debug for AuthManager {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("AuthManager")
-            .field("config", &self.config)
+            .field("enabled", &self.config.enabled)
+            .field("jwt_secret", &"[REDACTED]")
+            .field("jwt_expiration_secs", &self.config.jwt_expiration_secs)
+            .field("require_auth", &self.config.require_auth)
+            .field(
+                "session_idle_timeout_secs",
+                &self.config.session_idle_timeout_secs,
+            )
+            .field("require_proxy_auth", &self.config.require_proxy_auth)
             .field("sessions", &self.sessions)
             .field("store", &self.store.is_some())
             .finish()
@@ -542,12 +550,15 @@ impl AuthManager {
                 message: "Invalid API key".to_string(),
             })?;
         if let Some(ref expires_str) = record.expires_at {
-            if let Ok(expires) = chrono::DateTime::parse_from_rfc3339(expires_str) {
-                if chrono::Utc::now() > expires.with_timezone(&chrono::Utc) {
-                    return Err(EnterpriseError::AuthFailed {
-                        message: "API key expired".to_string(),
-                    });
+            let expires = chrono::DateTime::parse_from_rfc3339(expires_str).map_err(|_| {
+                EnterpriseError::AuthFailed {
+                    message: "Invalid API key expiration timestamp".to_string(),
                 }
+            })?;
+            if chrono::Utc::now() > expires.with_timezone(&chrono::Utc) {
+                return Err(EnterpriseError::AuthFailed {
+                    message: "API key expired".to_string(),
+                });
             }
         }
         let scopes: Vec<String> = serde_json::from_str(&record.scopes).unwrap_or_default();
@@ -600,12 +611,15 @@ impl AuthManager {
             });
         }
         if let Some(ref expires_str) = record.expires_at {
-            if let Ok(expires) = chrono::DateTime::parse_from_rfc3339(expires_str) {
-                if chrono::Utc::now() > expires.with_timezone(&chrono::Utc) {
-                    return Err(EnterpriseError::AuthFailed {
-                        message: "API key expired".to_string(),
-                    });
+            let expires = chrono::DateTime::parse_from_rfc3339(expires_str).map_err(|_| {
+                EnterpriseError::AuthFailed {
+                    message: "Invalid API key expiration timestamp".to_string(),
                 }
+            })?;
+            if chrono::Utc::now() > expires.with_timezone(&chrono::Utc) {
+                return Err(EnterpriseError::AuthFailed {
+                    message: "API key expired".to_string(),
+                });
             }
         }
         // Referential binding: the key lives exactly as long as its parent

@@ -14,13 +14,23 @@ pub struct GeneratedCert {
 }
 
 impl GeneratedCert {
-    /// Get certificate as DER
+    /// Get certificate as DER (decoding PEM when necessary).
     pub fn cert_der(&self) -> CertificateDer<'_> {
+        if let Some(Ok(der)) =
+            rustls_pemfile::certs(&mut std::io::Cursor::new(&self.certificate)).next()
+        {
+            return der;
+        }
         CertificateDer::from(self.certificate.clone())
     }
 
-    /// Get private key as DER
+    /// Get private key as DER (decoding PEM when necessary).
     pub fn key_der(&self) -> PrivateKeyDer<'_> {
+        if let Ok(Some(der)) =
+            rustls_pemfile::private_key(&mut std::io::Cursor::new(&self.private_key))
+        {
+            return der;
+        }
         PrivateKeyDer::try_from(self.private_key.clone())
             .unwrap_or_else(|_| PrivateKeyDer::Pkcs1(self.private_key.clone().into()))
     }
@@ -36,6 +46,7 @@ impl GeneratedCert {
 /// auto-detection instead of silently picking one. Being explicit also
 /// keeps `cargo-nextest` (one test per process) safe — no test depends
 /// on another having called `CryptoProvider::install_default()` first.
+#[allow(deprecated)] // Intentional: workspace uses ring CryptoProvider explicitly (see above).
 fn ring_provider() -> std::sync::Arc<rustls::crypto::CryptoProvider> {
     std::sync::Arc::new(rustls::crypto::ring::default_provider())
 }

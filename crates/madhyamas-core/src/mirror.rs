@@ -461,6 +461,7 @@ mod tests {
             status_code: 200,
             status_message: Some("OK".to_string()),
             headers,
+            raw_headers: Vec::new(),
             body: Some(body.to_vec()),
             content_type: content_type.map(|s| s.to_string()),
             duration_ms: 42,

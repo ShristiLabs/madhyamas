@@ -165,18 +165,40 @@ pub async fn embedded_fallback(uri: axum::http::Uri) -> impl IntoResponse {
     }
 
     // 2. Try disk-based serving (MADHYAMAS_WEB_DIR or web/dist)
+    // Strictly confine resolved paths to the canonical web root to prevent
+    // unauthenticated path traversal / arbitrary file read.
     let web_dir = std::env::var("MADHYAMAS_WEB_DIR").unwrap_or_else(|_| "web/dist".to_string());
-    let disk_path = format!("{}/{}", web_dir, path.trim_start_matches('/'));
+    let rel_path = path.trim_start_matches('/');
+    let rel_safe = !rel_path.contains('\0')
+        && !std::path::Path::new(rel_path).is_absolute()
+        && !std::path::Path::new(rel_path).components().any(|c| {
+            matches!(
+                c,
+                std::path::Component::ParentDir
+                    | std::path::Component::RootDir
+                    | std::path::Component::Prefix(_)
+            )
+        });
 
-    if let Ok(metadata) = std::fs::metadata(&disk_path) {
-        if metadata.is_file() {
-            if let Ok(data) = std::fs::read(&disk_path) {
-                let mime = mime_guess::from_path(&disk_path).first_or_octet_stream();
-                return Response::builder()
-                    .status(StatusCode::OK)
-                    .header(header::CONTENT_TYPE, mime.as_ref())
-                    .body(Body::from(data))
-                    .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response());
+    if rel_safe {
+        if let Ok(canonical_root) = tokio::fs::canonicalize(&web_dir).await {
+            let candidate = canonical_root.join(rel_path);
+            if let Ok(canonical_target) = tokio::fs::canonicalize(&candidate).await {
+                if canonical_target.starts_with(&canonical_root) {
+                    if let Ok(metadata) = tokio::fs::metadata(&canonical_target).await {
+                        if metadata.is_file() {
+                            if let Ok(data) = tokio::fs::read(&canonical_target).await {
+                                let mime = mime_guess::from_path(&canonical_target)
+                                    .first_or_octet_stream();
+                                return Response::builder()
+                                    .status(StatusCode::OK)
+                                    .header(header::CONTENT_TYPE, mime.as_ref())
+                                    .body(Body::from(data))
+                                    .unwrap_or_else(|_| StatusCode::NOT_FOUND.into_response());
+                            }
+                        }
+                    }
+                }
             }
         }
     }
@@ -186,8 +208,8 @@ pub async fn embedded_fallback(uri: axum::http::Uri) -> impl IntoResponse {
         return resp;
     }
 
-    let index_path = format!("{}/index.html", web_dir);
-    if let Ok(data) = std::fs::read(&index_path) {
+    let index_path = std::path::Path::new(&web_dir).join("index.html");
+    if let Ok(data) = tokio::fs::read(&index_path).await {
         let body_bytes = inject_base_path_disk(&data);
         return Response::builder()
             .status(StatusCode::OK)

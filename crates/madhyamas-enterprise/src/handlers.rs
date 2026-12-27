@@ -539,6 +539,13 @@ pub async fn login(
         );
         return Err(StatusCode::UNAUTHORIZED);
     }
+    if user.status != UserStatus::Active {
+        audit.log(
+            AuditEvent::new(AuditEventType::Login, "login failed: account not active")
+                .with_user(user.id.clone()),
+        );
+        return Err(StatusCode::FORBIDDEN);
+    }
     let role = user.role.as_label().to_string();
     let (token, refresh_token, session_id, expires_at) = auth
         .generate_token_pair(&user.id, &role)
@@ -666,21 +673,67 @@ pub async fn refresh_token(
     let claims = auth
         .validate_refresh_token(&req.refresh_token)
         .map_err(|_| StatusCode::UNAUTHORIZED)?;
-    // Confirm the session is still valid (not revoked / expired).
-    if let Some(sid) = &claims.sid {
-        let session = store
-            .get_session(sid)
-            .await
-            .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
-        match session {
-            Some(s) if !s.revoked => {}
-            _ => return Err(StatusCode::UNAUTHORIZED),
+    // Require a persisted, active, non-expired session.
+    let old_sid = claims
+        .sid
+        .as_deref()
+        .filter(|s| !s.is_empty())
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    let old_session = store
+        .get_session(old_sid)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if old_session.revoked {
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let now = chrono::Utc::now();
+    if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&old_session.expires_at) {
+        if now > exp.with_timezone(&chrono::Utc) {
+            let _ = store.revoke_session(old_sid).await;
+            return Err(StatusCode::UNAUTHORIZED);
         }
     }
-    let role = claims.role.clone();
-    let (token, refresh_token, _session_id, expires_at) = auth
-        .generate_token_pair(&claims.sub, &role)
+    if let Ok(last_act) = chrono::DateTime::parse_from_rfc3339(&old_session.last_activity) {
+        let idle_secs = now
+            .signed_duration_since(last_act.with_timezone(&chrono::Utc))
+            .num_seconds();
+        if idle_secs > auth.session_idle_timeout_secs() as i64 {
+            let _ = store.revoke_session(old_sid).await;
+            return Err(StatusCode::UNAUTHORIZED);
+        }
+    }
+    // Re-read the user to enforce status and pick up any role changes.
+    let user = store
+        .get_user(&claims.sub)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::UNAUTHORIZED)?;
+    if user.status != UserStatus::Active {
+        let _ = store.revoke_session(old_sid).await;
+        return Err(StatusCode::UNAUTHORIZED);
+    }
+    let role = user.role.as_label().to_string();
+    let (token, refresh_token, new_session_id, expires_at) = auth
+        .generate_token_pair(&user.id, &role)
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    let expires_dt = chrono::DateTime::<chrono::Utc>::from_timestamp(expires_at, 0)
+        .unwrap_or(now + chrono::Duration::hours(1));
+    let new_session = AuthSession {
+        id: new_session_id.clone(),
+        user_id: user.id.clone(),
+        jwt_jti: new_session_id,
+        created_at: now.to_rfc3339(),
+        expires_at: expires_dt.to_rfc3339(),
+        last_activity: now.to_rfc3339(),
+        revoked: false,
+    };
+    store
+        .create_session(&new_session)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    // Rotate: revoke the previous session after persisting the new one.
+    let _ = store.revoke_session(old_sid).await;
     Ok(Json(RefreshResponse {
         token,
         refresh_token,
@@ -747,11 +800,51 @@ pub async fn create_api_key(
     claims: axum::Extension<crate::middleware::AuthUser>,
     Json(req): Json<CreateApiKeyRequest>,
 ) -> Result<Json<ApiKey>, StatusCode> {
+    // Reject empty or malformed scopes and enforce caller role ceiling so
+    // non-admin users cannot mint wildcard or privileged API keys.
+    let caller_role = UserRole::from_label(&claims.role);
+    let mut validated_scopes: Vec<String> = Vec::with_capacity(req.scopes.len());
+    for raw_scope in &req.scopes {
+        let trimmed = raw_scope.trim();
+        let parsed = crate::auth::Scope::parse(trimmed);
+        if !parsed.is_valid() {
+            return Err(StatusCode::BAD_REQUEST);
+        }
+        if !caller_role.is_admin() {
+            if parsed.resource == "*" || parsed.permission == "*" {
+                return Err(StatusCode::FORBIDDEN);
+            }
+            let allowed = match caller_role {
+                UserRole::Viewer | UserRole::ReadOnly => {
+                    parsed.permission == "read" && parsed.resource != "config"
+                }
+                UserRole::User => {
+                    parsed.resource != "config"
+                        && matches!(
+                            parsed.permission.as_str(),
+                            "read" | "write" | "execute" | "export"
+                        )
+                }
+                UserRole::Admin => true,
+            };
+            if !allowed {
+                return Err(StatusCode::FORBIDDEN);
+            }
+        }
+        validated_scopes.push(trimmed.to_string());
+    }
+    if validated_scopes.is_empty() {
+        return Err(StatusCode::BAD_REQUEST);
+    }
+    let expires_at = match req.expires_in_days {
+        Some(d) if (1..=3650).contains(&d) => Some(chrono::Utc::now() + chrono::Duration::days(d)),
+        Some(_) => return Err(StatusCode::BAD_REQUEST),
+        None => None,
+    };
     let api_key = ApiKey::generate(&claims.user_id, &req.name);
     let now = chrono::Utc::now();
-    let expires_at = req.expires_in_days.map(|d| now + chrono::Duration::days(d));
     let key_hash = crate::auth::hash_api_key(&api_key.key);
-    let scopes_json = serde_json::to_string(&req.scopes).unwrap_or_else(|_| "[]".into());
+    let scopes_json = serde_json::to_string(&validated_scopes).unwrap_or_else(|_| "[]".into());
     let record = ApiKeyRecord {
         id: api_key.id.clone(),
         user_id: api_key.user_id.clone(),
@@ -768,7 +861,7 @@ pub async fn create_api_key(
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     let mut response_key = api_key.clone();
-    response_key.scopes = req.scopes.clone();
+    response_key.scopes = validated_scopes;
     audit.log(
         AuditEvent::new(AuditEventType::ApiKeyCreated, "API key created")
             .with_user(claims.user_id.clone())
@@ -777,7 +870,7 @@ pub async fn create_api_key(
     Ok(Json(response_key))
 }
 
-/// Revoke API key
+/// Revoke API key (owner or admin only).
 pub async fn revoke_api_key(
     State(_state): State<Arc<AppState>>,
     Extension(store): Extension<Arc<dyn EnterpriseStore>>,
@@ -785,6 +878,15 @@ pub async fn revoke_api_key(
     claims: axum::Extension<crate::middleware::AuthUser>,
     Path(key_id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
+    let record = store
+        .get_api_key_by_id(&key_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let is_admin = UserRole::from_label(&claims.role).is_admin();
+    if record.user_id != claims.user_id && !is_admin {
+        return Err(StatusCode::FORBIDDEN);
+    }
     store
         .revoke_api_key(&key_id)
         .await
@@ -792,7 +894,8 @@ pub async fn revoke_api_key(
     audit.log(
         AuditEvent::new(AuditEventType::ApiKeyRevoked, "API key revoked")
             .with_user(claims.user_id.clone())
-            .with_metadata("key_id", serde_json::json!(key_id)),
+            .with_metadata("key_id", serde_json::json!(key_id))
+            .with_metadata("owner_user_id", serde_json::json!(record.user_id)),
     );
     Ok(StatusCode::OK)
 }
@@ -1614,9 +1717,13 @@ pub async fn update_user(
     State(_state): State<Arc<AppState>>,
     Extension(store): Extension<Arc<dyn EnterpriseStore>>,
     Extension(audit): Extension<Arc<crate::AuditLogger>>,
+    claims: axum::Extension<crate::middleware::AuthUser>,
     Path(user_id): Path<String>,
     Json(req): Json<UpdateUserRequest>,
 ) -> Result<Json<User>, (StatusCode, Json<serde_json::Value>)> {
+    let revoke_sessions = req.password.as_deref().is_some_and(|p| !p.is_empty())
+        || req.role.is_some()
+        || req.status.is_some();
     let password_hash = match req.password {
         Some(ref pw) if !pw.is_empty() => {
             validate_password_complexity(pw).map_err(|e| {
@@ -1660,6 +1767,9 @@ pub async fn update_user(
             Json(serde_json::json!({"error": "failed to update user"})),
         )
     })?;
+    if revoke_sessions {
+        let _ = store.revoke_user_sessions(&user_id).await;
+    }
     let user = store
         .get_user(&user_id)
         .await
@@ -1675,6 +1785,7 @@ pub async fn update_user(
         ))?;
     audit.log(
         AuditEvent::new(AuditEventType::Custom, "user updated")
+            .with_user(claims.user_id.clone())
             .with_metadata("user_id", serde_json::json!(user_id)),
     );
     Ok(Json(user))
@@ -1685,14 +1796,22 @@ pub async fn delete_user(
     State(_state): State<Arc<AppState>>,
     Extension(store): Extension<Arc<dyn EnterpriseStore>>,
     Extension(audit): Extension<Arc<crate::AuditLogger>>,
+    claims: axum::Extension<crate::middleware::AuthUser>,
     Path(user_id): Path<String>,
 ) -> Result<StatusCode, StatusCode> {
+    store
+        .get_user(&user_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?
+        .ok_or(StatusCode::NOT_FOUND)?;
+    let _ = store.revoke_user_sessions(&user_id).await;
     store
         .delete_user(&user_id)
         .await
         .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
     audit.log(
         AuditEvent::new(AuditEventType::Custom, "user deleted")
+            .with_user(claims.user_id.clone())
             .with_metadata("user_id", serde_json::json!(user_id)),
     );
     Ok(StatusCode::OK)
@@ -1792,8 +1911,12 @@ pub struct CheckPermissionRequest {
 pub async fn check_permission(
     State(_state): State<Arc<AppState>>,
     Extension(store): Extension<Arc<dyn EnterpriseStore>>,
+    claims: axum::Extension<crate::middleware::AuthUser>,
     Json(req): Json<CheckPermissionRequest>,
 ) -> Result<Json<bool>, StatusCode> {
+    if req.user_id != claims.user_id && !UserRole::from_label(&claims.role).is_admin() {
+        return Err(StatusCode::FORBIDDEN);
+    }
     let user = store
         .get_user(&req.user_id)
         .await
@@ -1985,60 +2108,81 @@ pub struct OnboardingStep {
     pub optional: bool,
 }
 
+const ONBOARDING_STEPS: &[(&str, &str, &str, bool)] = &[
+    (
+        "welcome",
+        "Welcome to Madhyamas",
+        "Get started with Madhyamas",
+        false,
+    ),
+    (
+        "certificate",
+        "Install Certificate",
+        "Install the root CA certificate to intercept HTTPS traffic",
+        false,
+    ),
+    (
+        "proxy",
+        "Configure Proxy",
+        "Set up your browser or app to use the proxy",
+        false,
+    ),
+    (
+        "device",
+        "Connect a Device",
+        "Register a phone or tablet and scan its QR to capture its traffic under its own identity",
+        true,
+    ),
+    (
+        "features",
+        "Explore Features",
+        "Learn about breakpoints, mocks, and more",
+        true,
+    ),
+    ("tips", "Pro Tips", "Tips and tricks for power users", true),
+];
+
+fn onboarding_user_id(auth_user: Option<&crate::middleware::AuthUser>) -> &str {
+    auth_user.map(|u| u.user_id.as_str()).unwrap_or("default")
+}
+
 /// Get onboarding status
-pub async fn get_onboarding_status(State(_state): State<Arc<AppState>>) -> Json<OnboardingStatus> {
-    Json(OnboardingStatus {
-        completed: false,
-        current_step: 1,
-        total_steps: 6,
-        steps: vec![
-            OnboardingStep {
-                id: "welcome".to_string(),
-                title: "Welcome to Madhyamas".to_string(),
-                description: "Get started with Madhyamas".to_string(),
-                completed: false,
-                optional: false,
-            },
-            OnboardingStep {
-                id: "certificate".to_string(),
-                title: "Install Certificate".to_string(),
-                description: "Install the root CA certificate to intercept HTTPS traffic"
-                    .to_string(),
-                completed: false,
-                optional: false,
-            },
-            OnboardingStep {
-                id: "proxy".to_string(),
-                title: "Configure Proxy".to_string(),
-                description: "Set up your browser or app to use the proxy".to_string(),
-                completed: false,
-                optional: false,
-            },
-            OnboardingStep {
-                id: "device".to_string(),
-                title: "Connect a Device".to_string(),
-                description: "Register a phone or tablet and scan its QR to capture its \
-                              traffic under its own identity"
-                    .to_string(),
-                completed: false,
-                optional: true,
-            },
-            OnboardingStep {
-                id: "features".to_string(),
-                title: "Explore Features".to_string(),
-                description: "Learn about breakpoints, mocks, and more".to_string(),
-                completed: false,
-                optional: true,
-            },
-            OnboardingStep {
-                id: "tips".to_string(),
-                title: "Pro Tips".to_string(),
-                description: "Tips and tricks for power users".to_string(),
-                completed: false,
-                optional: true,
-            },
-        ],
-    })
+pub async fn get_onboarding_status(
+    State(_state): State<Arc<AppState>>,
+    Extension(store): Extension<Arc<dyn EnterpriseStore>>,
+    auth_user: Option<Extension<crate::middleware::AuthUser>>,
+) -> Result<Json<OnboardingStatus>, StatusCode> {
+    let user_id = onboarding_user_id(auth_user.as_deref());
+    let record = store
+        .get_onboarding_state(user_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+
+    let steps: Vec<OnboardingStep> = ONBOARDING_STEPS
+        .iter()
+        .map(|(id, title, description, optional)| OnboardingStep {
+            id: (*id).to_string(),
+            title: (*title).to_string(),
+            description: (*description).to_string(),
+            completed: record.completed_steps.iter().any(|s| s == id),
+            optional: *optional,
+        })
+        .collect();
+
+    let total_steps = steps.len() as u32;
+    let all_required_done = steps.iter().filter(|s| !s.optional).all(|s| s.completed);
+    let current_step = steps
+        .iter()
+        .position(|s| !s.completed)
+        .map(|i| (i + 1) as u32)
+        .unwrap_or(total_steps);
+
+    Ok(Json(OnboardingStatus {
+        completed: record.skipped || all_required_done,
+        current_step,
+        total_steps,
+        steps,
+    }))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2049,28 +2193,140 @@ pub struct CompleteOnboardingStepRequest {
 /// Complete onboarding step
 pub async fn complete_onboarding_step(
     State(_state): State<Arc<AppState>>,
-    Json(_req): Json<CompleteOnboardingStepRequest>,
-) -> StatusCode {
-    StatusCode::OK
+    Extension(store): Extension<Arc<dyn EnterpriseStore>>,
+    auth_user: Option<Extension<crate::middleware::AuthUser>>,
+    Json(req): Json<CompleteOnboardingStepRequest>,
+) -> Result<StatusCode, (StatusCode, Json<serde_json::Value>)> {
+    if !ONBOARDING_STEPS.iter().any(|(id, ..)| *id == req.step_id) {
+        return Err((
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({
+                "error": format!("unknown onboarding step '{}'", req.step_id)
+            })),
+        ));
+    }
+
+    let user_id = onboarding_user_id(auth_user.as_deref());
+    let mut record = store.get_onboarding_state(user_id).await.map_err(|e| {
+        (
+            StatusCode::INTERNAL_SERVER_ERROR,
+            Json(serde_json::json!({ "error": e.to_string() })),
+        )
+    })?;
+
+    if !record.completed_steps.iter().any(|s| s == &req.step_id) {
+        record.completed_steps.push(req.step_id);
+        store
+            .save_onboarding_state(user_id, &record)
+            .await
+            .map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": e.to_string() })),
+                )
+            })?;
+    }
+
+    Ok(StatusCode::OK)
 }
 
 /// Skip onboarding
-pub async fn skip_onboarding(State(_state): State<Arc<AppState>>) -> StatusCode {
-    StatusCode::OK
+pub async fn skip_onboarding(
+    State(_state): State<Arc<AppState>>,
+    Extension(store): Extension<Arc<dyn EnterpriseStore>>,
+    auth_user: Option<Extension<crate::middleware::AuthUser>>,
+) -> Result<StatusCode, StatusCode> {
+    let user_id = onboarding_user_id(auth_user.as_deref());
+    let mut record = store
+        .get_onboarding_state(user_id)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    record.skipped = true;
+    store
+        .save_onboarding_state(user_id, &record)
+        .await
+        .map_err(|_| StatusCode::INTERNAL_SERVER_ERROR)?;
+    Ok(StatusCode::OK)
 }
 
 // ============================================================================
 // Configuration Export/Import
 // ============================================================================
 
-/// Export all configuration
-pub async fn export_config(State(_state): State<Arc<AppState>>) -> Json<serde_json::Value> {
-    Json(serde_json::json!({
+/// Strip credential fields from exported proxy settings so passwords are never
+/// leaked in config backups or overwritten with blanks on re-import.
+fn strip_config_secrets(value: &mut serde_json::Value) {
+    if let Some(map) = value.as_object_mut() {
+        map.remove("socks_auth_password");
+        if let Some(upstream) = map
+            .get_mut("upstream_proxy")
+            .and_then(|v| v.as_object_mut())
+        {
+            upstream.remove("auth_password");
+        }
+    }
+}
+
+/// Mutable runtime settings keys allowed during `POST /api/config/import`.
+/// Listener bind addresses, ports, storage paths, and auth secrets stay
+/// protected from accidental overwrite.
+const IMPORTABLE_CONFIG_KEYS: &[&str] = &[
+    "public_ip",
+    "verbose",
+    "max_requests",
+    "intercept_https",
+    "max_body_size",
+    "max_total_size_mb",
+    "capture_request_bodies",
+    "capture_response_bodies",
+    "ignored_domains",
+    "passthrough_domains",
+    "enable_http2",
+    "allowed_ips",
+];
+
+/// Export all configuration (redacted runtime settings + persisted intercept rules).
+pub async fn export_config(
+    State(state): State<Arc<AppState>>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let settings = match &state.proxy_config {
+        Some(cfg_lock) => {
+            let mut val = serde_json::to_value(&*cfg_lock.read()).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("serialize settings: {e}") })),
+                )
+            })?;
+            strip_config_secrets(&mut val);
+            val
+        }
+        None => serde_json::json!({}),
+    };
+
+    let rules = match &state.intercept_store {
+        Some(store) => {
+            let raw = store.export_all().await.map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("export rules: {e}") })),
+                )
+            })?;
+            serde_json::from_str::<serde_json::Value>(&raw).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("parse exported rules: {e}") })),
+                )
+            })?
+        }
+        None => serde_json::json!({}),
+    };
+
+    Ok(Json(serde_json::json!({
         "version": env!("CARGO_PKG_VERSION"),
         "exported_at": chrono::Utc::now().to_rfc3339(),
-        "settings": {},
-        "rules": {},
-    }))
+        "settings": settings,
+        "rules": rules,
+    })))
 }
 
 #[derive(Debug, Deserialize)]
@@ -2078,10 +2334,135 @@ pub struct ImportConfigRequest {
     pub config: serde_json::Value,
 }
 
-/// Import configuration
+/// Import configuration (runtime settings allowlist + intercept rules) and
+/// reload in-memory managers atomically where possible.
 pub async fn import_config(
-    State(_state): State<Arc<AppState>>,
-    Json(_req): Json<ImportConfigRequest>,
-) -> StatusCode {
-    StatusCode::OK
+    State(state): State<Arc<AppState>>,
+    Extension(audit): Extension<Arc<crate::AuditLogger>>,
+    auth_user: Option<Extension<crate::middleware::AuthUser>>,
+    Json(req): Json<ImportConfigRequest>,
+) -> Result<Json<serde_json::Value>, (StatusCode, Json<serde_json::Value>)> {
+    let obj = req.config.as_object().ok_or_else(|| {
+        (
+            StatusCode::BAD_REQUEST,
+            Json(serde_json::json!({ "error": "config must be a JSON object" })),
+        )
+    })?;
+
+    let mut imported_settings = Vec::new();
+    if let Some(settings_val) = obj.get("settings").filter(|v| !v.is_null()) {
+        let settings_obj = settings_val.as_object().ok_or_else(|| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "config.settings must be a JSON object" })),
+            )
+        })?;
+
+        if let Some(cfg_lock) = &state.proxy_config {
+            let mut merged = serde_json::to_value(&*cfg_lock.read()).map_err(|e| {
+                (
+                    StatusCode::INTERNAL_SERVER_ERROR,
+                    Json(serde_json::json!({ "error": format!("serialize settings: {e}") })),
+                )
+            })?;
+            if let Some(dst) = merged.as_object_mut() {
+                for key in IMPORTABLE_CONFIG_KEYS {
+                    if let Some(v) = settings_obj.get(*key) {
+                        dst.insert((*key).to_string(), v.clone());
+                        imported_settings.push((*key).to_string());
+                    }
+                }
+            }
+            let updated: madhyamas_core::ProxyConfig =
+                serde_json::from_value(merged).map_err(|e| {
+                    (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({ "error": format!("invalid settings: {e}") })),
+                    )
+                })?;
+            updated.access_control_list().map_err(|e| {
+                (
+                    StatusCode::BAD_REQUEST,
+                    Json(serde_json::json!({ "error": format!("invalid allowed_ips: {e}") })),
+                )
+            })?;
+            let save_res = updated.save();
+            *cfg_lock.write() = updated;
+            if let Err(e) = save_res {
+                tracing::warn!("Imported settings applied in memory, failed to persist: {e}");
+            }
+        }
+    }
+
+    let mut imported_rules = false;
+    if let Some(rules_val) = obj.get("rules").filter(|v| !v.is_null()) {
+        if !rules_val.is_object() {
+            return Err((
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": "config.rules must be a JSON object" })),
+            ));
+        }
+        let store = state.intercept_store.as_ref().ok_or_else(|| {
+            (
+                StatusCode::SERVICE_UNAVAILABLE,
+                Json(serde_json::json!({ "error": "intercept rule persistence not enabled" })),
+            )
+        })?;
+        let rules_json = serde_json::to_string(rules_val).map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("serialize rules: {e}") })),
+            )
+        })?;
+        store.import_all(&rules_json).await.map_err(|e| {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(serde_json::json!({ "error": format!("import rules failed: {e}") })),
+            )
+        })?;
+
+        // Reload in-memory intercept managers from store so imported rules take
+        // effect immediately.
+        if let Ok(rules) = store.load_mock_rules().await {
+            state.mock_manager.clear();
+            state.mock_manager.import_rules(rules);
+        }
+        if let Ok(rules) = store.load_rewrite_rules().await {
+            state.rewrite_manager.clear();
+            for rule in rules {
+                state.rewrite_manager.add_rule(rule).await;
+            }
+        }
+        if let Ok(rules) = store.load_breakpoint_rules().await {
+            state.breakpoint_manager.clear();
+            for rule in rules {
+                state.breakpoint_manager.add_rule(rule).await;
+            }
+        }
+        if let Ok(Some((profile, enabled))) = store.load_throttle_profile().await {
+            state.throttle_manager.set_profile(profile).await;
+            state.throttle_manager.set_enabled(enabled).await;
+        }
+        if let Ok(entries) = store.load_block_list_entries().await {
+            state.block_list_manager.clear().await;
+            for entry in entries {
+                state.block_list_manager.add_entry(entry).await;
+            }
+        }
+        imported_rules = true;
+    }
+
+    let mut event = AuditEvent::new(AuditEventType::ConfigChanged, "Configuration imported")
+        .with_metadata("settings_keys", serde_json::json!(imported_settings))
+        .with_metadata("rules_imported", serde_json::json!(imported_rules));
+    if let Some(Extension(ref user)) = auth_user {
+        event = event.with_user(user.user_id.clone());
+    }
+    audit.log(event);
+
+    Ok(Json(serde_json::json!({
+        "success": true,
+        "imported_settings": imported_settings,
+        "imported_rules": imported_rules,
+    })))
 }

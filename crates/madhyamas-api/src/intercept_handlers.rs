@@ -286,16 +286,38 @@ pub async fn delete_breakpoint_rule(
 }
 
 /// Get all paused traffic
-pub async fn get_paused_traffic(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_paused_traffic(
+    State(state): State<Arc<AppState>>,
+    device_scope: Option<Extension<crate::auth::DeviceScope>>,
+) -> impl IntoResponse {
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Device-scoped keys cannot access global paused traffic".to_string(),
+            }),
+        )
+            .into_response();
+    }
     let paused = state.breakpoint_manager.get_paused();
-    Json(paused)
+    Json(paused).into_response()
 }
 
 /// Get a specific paused item
 pub async fn get_paused_item(
     State(state): State<Arc<AppState>>,
+    device_scope: Option<Extension<crate::auth::DeviceScope>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Device-scoped keys cannot access global paused traffic".to_string(),
+            }),
+        )
+            .into_response();
+    }
     match state.breakpoint_manager.get_paused_by_id(&id) {
         Some(paused) => Json(paused).into_response(),
         None => (
@@ -316,9 +338,19 @@ pub struct ResumeRequest {
 
 pub async fn resume_paused_item(
     State(state): State<Arc<AppState>>,
+    device_scope: Option<Extension<crate::auth::DeviceScope>>,
     Path(id): Path<String>,
     Json(req): Json<ResumeRequest>,
 ) -> impl IntoResponse {
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Device-scoped keys cannot resume global paused traffic".to_string(),
+            }),
+        )
+            .into_response();
+    }
     if state.breakpoint_manager.resume(&id, req.action) {
         StatusCode::OK.into_response()
     } else {
@@ -594,8 +626,8 @@ pub async fn batch_toggle_mocks(
             .mock_manager
             .get_rule(id)
             .filter(|r| rule_visible(actor.as_deref(), r.device_id.as_deref()));
-        match (visible, state.mock_manager.toggle_rule(id, req.enabled)) {
-            (Some(rule), true) => {
+        if let Some(rule) = visible {
+            if state.mock_manager.toggle_rule(id, req.enabled) {
                 updated += 1;
                 audit_rule_mutation(
                     &state,
@@ -609,8 +641,11 @@ pub async fn batch_toggle_mocks(
                     },
                     rule.device_id.as_deref(),
                 );
+            } else {
+                not_found.push(id.clone());
             }
-            _ => not_found.push(id.clone()),
+        } else {
+            not_found.push(id.clone());
         }
     }
     Json(serde_json::json!({
@@ -658,6 +693,15 @@ pub async fn create_mock_from_traffic(
     for entry_id in &req.entry_ids {
         match state.traffic_store.get_by_id(entry_id).await {
             Ok(Some(entry)) => {
+                if let Some(ref scope) = device_scope {
+                    if entry.device_id.as_deref() != Some(scope.as_str()) {
+                        errors.push(serde_json::json!({
+                            "entry_id": entry_id,
+                            "error": "Traffic entry not found",
+                        }));
+                        continue;
+                    }
+                }
                 let request = &entry.request;
                 let response = match &entry.response {
                     Some(r) => r,
@@ -756,8 +800,8 @@ pub async fn batch_toggle_rewrites(
             .rewrite_manager
             .get_rule(id)
             .filter(|r| rule_visible(actor.as_deref(), r.device_id.as_deref()));
-        match (visible, state.rewrite_manager.toggle_rule(id, req.enabled)) {
-            (Some(rule), true) => {
+        if let Some(rule) = visible {
+            if state.rewrite_manager.toggle_rule(id, req.enabled) {
                 updated += 1;
                 audit_rule_mutation(
                     &state,
@@ -771,8 +815,11 @@ pub async fn batch_toggle_rewrites(
                     },
                     rule.device_id.as_deref(),
                 );
+            } else {
+                not_found.push(id.clone());
             }
-            _ => not_found.push(id.clone()),
+        } else {
+            not_found.push(id.clone());
         }
     }
     Json(serde_json::json!({
@@ -1281,10 +1328,20 @@ pub struct RecordingRequest {
 
 pub async fn set_mock_recording(
     State(state): State<Arc<AppState>>,
+    actor: Option<Extension<RuleActor>>,
     Json(req): Json<RecordingRequest>,
 ) -> impl IntoResponse {
+    if forced_scope(actor.as_deref()).is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Device-scoped keys cannot modify global mock recording".to_string(),
+            }),
+        )
+            .into_response();
+    }
     state.mock_manager.set_recording(req.enabled);
-    Json(serde_json::json!({ "recording": req.enabled }))
+    Json(serde_json::json!({ "recording": req.enabled })).into_response()
 }
 
 /// Get recording status
@@ -1294,9 +1351,21 @@ pub async fn get_mock_recording_status(State(state): State<Arc<AppState>>) -> im
 }
 
 /// Get recorded mocks
-pub async fn get_recorded_mocks(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn get_recorded_mocks(
+    State(state): State<Arc<AppState>>,
+    actor: Option<Extension<RuleActor>>,
+) -> impl IntoResponse {
+    if forced_scope(actor.as_deref()).is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Device-scoped keys cannot access global recorded mocks".to_string(),
+            }),
+        )
+            .into_response();
+    }
     let mocks = state.mock_manager.get_recorded_mocks();
-    Json(mocks)
+    Json(mocks).into_response()
 }
 
 /// Promote recorded mocks to active rules
@@ -1304,9 +1373,18 @@ pub async fn promote_recorded_mocks(
     State(state): State<Arc<AppState>>,
     actor: Option<Extension<RuleActor>>,
 ) -> impl IntoResponse {
-    // Default scoping (issue #109): agent keys promote into their parent
-    // device's namespace.
+    // Default scoping (issue #109): agent keys cannot promote global recorded
+    // mocks belonging to other devices into their own namespace.
     let device_scope = forced_scope(actor.as_deref());
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(ErrorResponse {
+                error: "Device-scoped keys cannot promote global recorded mocks".to_string(),
+            }),
+        )
+            .into_response();
+    }
     let count = state
         .mock_manager
         .promote_recorded_mocks(device_scope.clone());
@@ -1322,11 +1400,17 @@ pub async fn promote_recorded_mocks(
         },
         device_scope.as_deref(),
     );
-    Json(serde_json::json!({ "promoted": count }))
+    Json(serde_json::json!({ "promoted": count })).into_response()
 }
 
 /// Clear recorded mocks
-pub async fn clear_recorded_mocks(State(state): State<Arc<AppState>>) -> impl IntoResponse {
+pub async fn clear_recorded_mocks(
+    State(state): State<Arc<AppState>>,
+    actor: Option<Extension<RuleActor>>,
+) -> impl IntoResponse {
+    if forced_scope(actor.as_deref()).is_some() {
+        return StatusCode::FORBIDDEN;
+    }
     state.mock_manager.clear_recorded_mocks();
     StatusCode::NO_CONTENT
 }
@@ -2008,6 +2092,7 @@ pub struct BatchSaveFromTrafficRequest {
 
 pub async fn batch_save_requests_from_traffic(
     State(state): State<Arc<AppState>>,
+    device_scope: Option<Extension<crate::auth::DeviceScope>>,
     Json(req): Json<BatchSaveFromTrafficRequest>,
 ) -> impl IntoResponse {
     if req.entry_ids.is_empty() {
@@ -2020,6 +2105,15 @@ pub async fn batch_save_requests_from_traffic(
     for entry_id in &req.entry_ids {
         match state.traffic_store.get_by_id(entry_id).await {
             Ok(Some(entry)) => {
+                if let Some(ref scope) = device_scope {
+                    if entry.device_id.as_deref() != Some(scope.device_id.as_str()) {
+                        errors.push(serde_json::json!({
+                            "entry_id": entry_id,
+                            "error": "Traffic entry not found",
+                        }));
+                        continue;
+                    }
+                }
                 let name = match &req.name_prefix {
                     Some(prefix) => {
                         format!("{}: {} {}", prefix, entry.request.method, entry.request.url)

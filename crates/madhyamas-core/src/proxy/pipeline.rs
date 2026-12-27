@@ -105,21 +105,19 @@ impl UpstreamResponse {
         }
     }
 
-    async fn collect_bytes(self) -> crate::Result<bytes::Bytes> {
-        match self {
-            Self::Hyper(r) => {
-                use http_body_util::BodyExt;
-                r.into_body()
-                    .collect()
-                    .await
-                    .map(|c| c.to_bytes())
-                    .map_err(|e| Error::Proxy(format!("Failed to read response body: {e}")))
+    async fn collect_bytes(mut self) -> crate::Result<bytes::Bytes> {
+        const MAX_UPSTREAM_BODY_BYTES: usize = 128 * 1024 * 1024;
+        let mut out = bytes::BytesMut::new();
+        while let Some(chunk) = self.next_chunk().await? {
+            if out.len().saturating_add(chunk.len()) > MAX_UPSTREAM_BODY_BYTES {
+                return Err(Error::Proxy(format!(
+                    "Upstream response body exceeds {} byte limit",
+                    MAX_UPSTREAM_BODY_BYTES
+                )));
             }
-            Self::Reqwest(r) => r
-                .bytes()
-                .await
-                .map_err(|e| Error::Proxy(format!("Failed to read response body: {e}"))),
+            out.extend_from_slice(&chunk);
         }
+        Ok(out.freeze())
     }
 }
 
@@ -160,6 +158,48 @@ pub struct Pipeline<'a> {
     /// origin when the pipeline is built outside a proxied connection
     /// (e.g. tests).
     attribution: AttributionContext,
+}
+
+/// Walk HTTP/1.1 chunked framing boundaries strictly to determine whether a
+/// complete chunked message (terminating `0[;ext]\r\n` + optional trailers +
+/// `\r\n`) has been received. Never scans payload bytes for `0\r\n\r\n`.
+fn chunked_body_complete(data: &[u8]) -> crate::Result<bool> {
+    let mut pos = 0;
+    loop {
+        if pos >= data.len() {
+            return Ok(false);
+        }
+        let Some(rel_end) = data[pos..].windows(2).position(|w| w == b"\r\n") else {
+            return Ok(false);
+        };
+        let line_end = pos + rel_end;
+        let size_line = std::str::from_utf8(&data[pos..line_end])
+            .map_err(|_| Error::Proxy("Invalid UTF-8 in chunk size line".into()))?;
+        let size_hex = size_line.split(';').next().unwrap_or("").trim();
+        let chunk_size = usize::from_str_radix(size_hex, 16)
+            .map_err(|_| Error::Proxy(format!("Invalid chunk size '{}'", size_hex)))?;
+        pos = line_end + 2;
+
+        if chunk_size == 0 {
+            // Optional trailer fields terminated by an empty line `\r\n`.
+            if data[pos..].starts_with(b"\r\n") {
+                return Ok(true);
+            }
+            return Ok(data[pos..].windows(4).any(|w| w == b"\r\n\r\n"));
+        }
+
+        let after_data = pos
+            .checked_add(chunk_size)
+            .and_then(|end| end.checked_add(2))
+            .ok_or_else(|| Error::Proxy("Chunk size overflow".into()))?;
+        if after_data > data.len() {
+            return Ok(false);
+        }
+        if &data[after_data - 2..after_data] != b"\r\n" {
+            return Err(Error::Proxy("Missing CRLF after chunk payload".into()));
+        }
+        pos = after_data;
+    }
 }
 
 impl<'a> Pipeline<'a> {
@@ -266,20 +306,41 @@ impl<'a> Pipeline<'a> {
     }
 
     /// Check if a request should be excluded from traffic capture.
-    /// Excludes Madhyamas's own API requests to prevent feedback loops.
+    /// Excludes Madhyamas's own API requests to prevent feedback loops without
+    /// falsely excluding external hosts that happen to use the same port.
     pub fn should_exclude_from_capture(&self, request: &RequestData) -> bool {
         let api_port = self.config.api_port;
 
-        // Check if request is to Madhyamas's own API
-        if let Some(host) = request.headers.get("Host").or(request.headers.get("host")) {
-            // Match patterns like "localhost:3001", "127.0.0.1:3001", "10.0.0.37:3001"
-            if host.ends_with(&format!(":{}", api_port)) {
+        // Check Host header against both local/self host AND api_port.
+        if let Some(host_hdr) = request.headers.get("Host").or(request.headers.get("host")) {
+            let (host, port) = crate::proxy::engine::parse_authority(host_hdr, 80);
+            if port == api_port
+                && crate::proxy::engine::is_local_or_self_host(
+                    host,
+                    &self.config.host,
+                    self.config.public_ip.as_deref(),
+                )
+            {
                 return true;
             }
         }
 
-        // Also check the URL directly
-        request.url.contains(&format!(":{}/api/", api_port))
+        // Also check the parsed URL authority directly.
+        if let Ok(parsed) = url::Url::parse(&request.url) {
+            if let (Some(host), Some(port)) = (parsed.host_str(), parsed.port_or_known_default()) {
+                if port == api_port
+                    && crate::proxy::engine::is_local_or_self_host(
+                        host,
+                        &self.config.host,
+                        self.config.public_ip.as_deref(),
+                    )
+                {
+                    return true;
+                }
+            }
+        }
+
+        false
     }
 
     /// Return all attached intercept handlers sorted by priority (ascending).
@@ -348,7 +409,8 @@ impl<'a> Pipeline<'a> {
             .await?;
         let _ = self.traffic_tx.send(entry);
 
-        let response_bytes = self.build_response_bytes(response);
+        let is_head = request_data.method == crate::traffic::HttpMethod::Head;
+        let response_bytes = self.build_response_bytes_for_method(response, is_head);
         client_stream.write_all(&response_bytes).await?;
 
         self.record_response_metrics(
@@ -552,6 +614,12 @@ impl<'a> Pipeline<'a> {
                 // the live request data so downstream pipeline stages
                 // (mocks, forwarding, etc.) see the modified values.
                 if let Some(ref ext_req) = ctx.request {
+                    let prev_headers = std::mem::take(&mut request_data.headers);
+                    crate::traffic::sync_raw_headers_from_map(
+                        &prev_headers,
+                        &mut request_data.raw_headers,
+                        &ext_req.headers,
+                    );
                     request_data.method = ext_req.method.as_str().into();
                     request_data.url = ext_req.url.clone();
                     request_data.host = ext_req.host.clone();
@@ -575,6 +643,7 @@ impl<'a> Pipeline<'a> {
                         status_code: ext_resp.status_code,
                         status_message: ext_resp.status_message.clone(),
                         headers: ext_resp.headers.clone(),
+                        raw_headers: Vec::new(),
                         body: ext_resp.body.clone(),
                         content_type: ext_resp
                             .content_type
@@ -692,6 +761,7 @@ impl<'a> Pipeline<'a> {
                             status_code,
                             status_message: None,
                             headers,
+                            raw_headers: Vec::new(),
                             body: body.map(|b| b.into_bytes()),
                             content_type: Some("application/json".to_string()),
                             duration_ms: 0,
@@ -775,6 +845,7 @@ impl<'a> Pipeline<'a> {
                     status_code: 502,
                     status_message: Some("Bad Gateway".to_string()),
                     headers: std::collections::HashMap::new(),
+                    raw_headers: Vec::new(),
                     body: Some(error_detail.into_bytes()),
                     content_type: Some("text/plain".to_string()),
                     duration_ms: waiting_ms,
@@ -899,6 +970,12 @@ impl<'a> Pipeline<'a> {
                                 .map(|r| r.body.as_deref())
                                 .unwrap_or(response.body.as_deref());
                             let body_changed = ext_resp.body.as_deref() != input_body;
+                            let prev_headers = std::mem::take(&mut response.headers);
+                            crate::traffic::sync_raw_headers_from_map(
+                                &prev_headers,
+                                &mut response.raw_headers,
+                                &ext_resp.headers,
+                            );
                             response.status_code = ext_resp.status_code;
                             response.headers = ext_resp.headers.clone();
                             if body_changed {
@@ -907,10 +984,16 @@ impl<'a> Pipeline<'a> {
                                     response
                                         .headers
                                         .retain(|k, _| !k.eq_ignore_ascii_case("content-encoding"));
+                                    response.raw_headers.retain(|(k, _)| {
+                                        !k.eq_ignore_ascii_case("content-encoding")
+                                    });
                                 }
                                 response
                                     .headers
                                     .retain(|k, _| !k.eq_ignore_ascii_case("content-length"));
+                                response
+                                    .raw_headers
+                                    .retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
                             }
                             response.content_type = ext_resp
                                 .content_type
@@ -1012,8 +1095,9 @@ impl<'a> Pipeline<'a> {
                 // This is done AFTER all intercept hooks (scripts, rewrites,
                 // breakpoints) have run so that response modifications are
                 // visible to the client.
+                let is_head = request_data.method == crate::traffic::HttpMethod::Head;
                 if let Err(e) = self
-                    .write_response_to_client(&response, client_stream)
+                    .write_response_to_client_for_method(&response, client_stream, is_head)
                     .await
                 {
                     warn!("Failed to write response to client: {}", e);
@@ -1069,6 +1153,7 @@ impl<'a> Pipeline<'a> {
                     status_code: 502,
                     status_message: Some("Bad Gateway".to_string()),
                     headers: std::collections::HashMap::new(),
+                    raw_headers: Vec::new(),
                     body: Some(error_detail.into_bytes()),
                     content_type: Some("text/plain".to_string()),
                     duration_ms: total_ms,
@@ -1156,10 +1241,13 @@ impl<'a> Pipeline<'a> {
         let method = parts[0];
         let path = parts[1];
 
-        // Parse headers
-        let mut headers = std::collections::HashMap::new();
-        let mut content_length = 0;
+        // Parse headers with strict framing validation (RFC 9112 §6.1 / §6.3)
+        // to reject request-smuggling ambiguities.
+        let mut raw_pairs: Vec<(String, String)> = Vec::new();
+        let mut content_length: Option<usize> = None;
         let mut content_type = None;
+        let mut has_transfer_encoding = false;
+        let mut is_chunked = false;
 
         for line in lines {
             if line.is_empty() {
@@ -1170,19 +1258,41 @@ impl<'a> Pipeline<'a> {
                 let value = value.trim().to_string();
 
                 if key.eq_ignore_ascii_case("content-length") {
-                    content_length = value.parse().unwrap_or(0);
+                    let parsed: usize = value.parse().map_err(|_| {
+                        Error::Proxy(format!("Invalid Content-Length header: '{}'", value))
+                    })?;
+                    if let Some(prev) = content_length {
+                        if prev != parsed {
+                            return Err(Error::Proxy(
+                                "Conflicting duplicate Content-Length headers".into(),
+                            ));
+                        }
+                    }
+                    content_length = Some(parsed);
+                } else if key.eq_ignore_ascii_case("transfer-encoding") {
+                    has_transfer_encoding = true;
+                    if value
+                        .split(',')
+                        .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+                    {
+                        is_chunked = true;
+                    }
                 } else if key.eq_ignore_ascii_case("content-type") {
                     content_type = Some(value.clone());
                 }
 
-                headers.insert(key, value);
+                raw_pairs.push((key, value));
             }
         }
+        let (headers, raw_headers) = crate::traffic::build_headers_and_raw(raw_pairs);
 
-        // Detect chunked transfer encoding
-        let is_chunked = headers.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked")
-        });
+        if has_transfer_encoding && content_length.is_some() {
+            return Err(Error::Proxy(
+                "Rejecting request with both Transfer-Encoding and Content-Length".into(),
+            ));
+        }
+
+        let content_length = content_length.unwrap_or(0);
 
         // Find where headers end and body begins
         let header_end = data
@@ -1243,6 +1353,7 @@ impl<'a> Pipeline<'a> {
             host: host.to_string(),
             path: actual_path,
             headers,
+            raw_headers,
             body,
             content_type,
             http_version: Some("HTTP/1.1".to_string()),
@@ -1259,31 +1370,27 @@ impl<'a> Pipeline<'a> {
         body: Option<Vec<u8>>,
         headers: &std::collections::HashMap<String, String>,
     ) -> crate::Result<Option<Vec<u8>>> {
-        // Check for chunked transfer encoding
+        const MAX_REQUEST_BODY_BYTES: usize = 128 * 1024 * 1024;
+
+        // Check for chunked transfer encoding (comma-separated token match).
         let is_chunked = headers.iter().any(|(k, v)| {
-            k.eq_ignore_ascii_case("transfer-encoding") && v.eq_ignore_ascii_case("chunked")
+            k.eq_ignore_ascii_case("transfer-encoding")
+                && v.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
         });
 
         if is_chunked {
-            // For chunked: read raw data until we see the final chunk terminator
-            // (`0\r\n\r\n`, or `0` chunk with optional extension/trailers ending in `\r\n\r\n`).
+            // Walk real chunk boundaries (never scan raw payload bytes for
+            // `0\r\n\r\n` or `\r\n0`) and cap total buffered bytes.
             let mut raw = body.unwrap_or_default();
 
-            let has_terminator = |buf: &[u8]| {
-                if buf.windows(5).any(|w| w == b"0\r\n\r\n") {
-                    return true;
+            while !chunked_body_complete(&raw)? {
+                if raw.len() >= MAX_REQUEST_BODY_BYTES {
+                    return Err(Error::Proxy(format!(
+                        "Chunked request body exceeds {} byte limit",
+                        MAX_REQUEST_BODY_BYTES
+                    )));
                 }
-                // Handle chunk extension or trailer headers after the zero-length chunk.
-                if let Some(pos) = buf.windows(3).position(|w| w == b"\r\n0") {
-                    let rest = &buf[pos + 3..];
-                    if matches!(rest.first(), Some(b'\r' | b';')) {
-                        return rest.windows(4).any(|w| w == b"\r\n\r\n");
-                    }
-                }
-                false
-            };
-
-            while !has_terminator(&raw) {
                 let mut chunk = vec![0u8; 65536];
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(30),
@@ -1292,7 +1399,15 @@ impl<'a> Pipeline<'a> {
                 .await
                 {
                     Ok(Ok(0)) => break, // client closed
-                    Ok(Ok(n)) => raw.extend_from_slice(&chunk[..n]),
+                    Ok(Ok(n)) => {
+                        if raw.len().saturating_add(n) > MAX_REQUEST_BODY_BYTES {
+                            return Err(Error::Proxy(format!(
+                                "Chunked request body exceeds {} byte limit",
+                                MAX_REQUEST_BODY_BYTES
+                            )));
+                        }
+                        raw.extend_from_slice(&chunk[..n]);
+                    }
                     Ok(Err(e)) => {
                         return Err(Error::Proxy(format!(
                             "Failed to read chunked request body: {}",
@@ -1311,12 +1426,24 @@ impl<'a> Pipeline<'a> {
             let decoded = Self::decode_chunked(&raw);
             Ok(Some(decoded))
         } else {
-            // Content-Length based: read until we have the full body
-            let content_length: usize = headers
+            // Content-Length based: read until we have the full body (bounded).
+            let content_length = match headers
                 .iter()
                 .find(|(k, _)| k.eq_ignore_ascii_case("content-length"))
-                .and_then(|(_, v)| v.parse().ok())
-                .unwrap_or(0);
+            {
+                Some((_, v)) => v
+                    .trim()
+                    .parse::<usize>()
+                    .map_err(|_| Error::Proxy(format!("Invalid Content-Length header: '{}'", v)))?,
+                None => 0,
+            };
+
+            if content_length > MAX_REQUEST_BODY_BYTES {
+                return Err(Error::Proxy(format!(
+                    "Request Content-Length {} exceeds {} byte limit",
+                    content_length, MAX_REQUEST_BODY_BYTES
+                )));
+            }
 
             if content_length == 0 {
                 return Ok(body);
@@ -1324,9 +1451,12 @@ impl<'a> Pipeline<'a> {
 
             let mut buf = body.unwrap_or_default();
 
-            // Read more if we don't have the full body yet
+            // Read more in bounded chunks (never allocate the full declared
+            // Content-Length upfront, which enables instant OOM DoS).
+            const MAX_READ_CHUNK: usize = 64 * 1024;
             while buf.len() < content_length {
-                let mut chunk = vec![0u8; content_length - buf.len()];
+                let remaining = content_length - buf.len();
+                let mut chunk = vec![0u8; remaining.min(MAX_READ_CHUNK)];
                 match tokio::time::timeout(
                     std::time::Duration::from_secs(30),
                     reader.read(&mut chunk),
@@ -1398,13 +1528,18 @@ impl<'a> Pipeline<'a> {
     ) -> crate::Result<RequestOutcome> {
         let status_code = response.status().as_u16();
         let status_reason = response.status().canonical_reason().unwrap_or("OK");
-        let response_headers = Self::extract_response_headers(response.headers());
-        let content_type = response_headers.get("content-type").cloned();
+        let (response_headers, response_raw_headers) =
+            Self::extract_response_headers(response.headers());
+        let content_type = response_headers
+            .get("content-type")
+            .or_else(|| response_headers.get("Content-Type"))
+            .cloned();
 
         // Write headers immediately with chunked transfer encoding so the
         // client receives the stream without buffering.
         let mut head = format!("HTTP/1.1 {} {}\r\n", status_code, status_reason);
-        for (k, v) in &response_headers {
+        let pairs = crate::traffic::header_pairs(&response_headers, &response_raw_headers);
+        for (k, v) in &pairs {
             head.push_str(&format!("{}: {}\r\n", k, v));
         }
         head.push_str("Transfer-Encoding: chunked\r\n");
@@ -1426,6 +1561,7 @@ impl<'a> Pipeline<'a> {
                 status_code,
                 status_message: Some(status_reason.to_string()),
                 headers: response_headers.clone(),
+                raw_headers: response_raw_headers.clone(),
                 body: None,
                 content_type: content_type.clone(),
                 duration_ms: ttfb_ms,
@@ -1514,6 +1650,7 @@ impl<'a> Pipeline<'a> {
             status_code,
             status_message: Some(status_reason.to_string()),
             headers: response_headers,
+            raw_headers: Vec::new(),
             body: if captured.is_empty() {
                 None
             } else {
@@ -1566,24 +1703,28 @@ impl<'a> Pipeline<'a> {
         Ok(RequestOutcome::Aborted)
     }
 
-    /// Copy non-hop-by-hop response headers from a `reqwest::Response`.
+    /// Copy non-hop-by-hop response headers from a header map, preserving
+    /// duplicate header lines (e.g. multiple `Set-Cookie`, `Vary`, `Link`).
     fn extract_response_headers(
         raw_headers: &reqwest::header::HeaderMap,
-    ) -> std::collections::HashMap<String, String> {
-        let mut headers = std::collections::HashMap::new();
+    ) -> (
+        std::collections::HashMap<String, String>,
+        Vec<(String, String)>,
+    ) {
+        let mut pairs = Vec::with_capacity(raw_headers.len());
         for (name, value) in raw_headers {
             let name_lower = name.as_str().to_lowercase();
             if !matches!(
                 name_lower.as_str(),
                 "transfer-encoding" | "content-length" | "connection" | "keep-alive"
             ) {
-                headers.insert(
+                pairs.push((
                     name.as_str().to_string(),
                     value.to_str().unwrap_or("").to_string(),
-                );
+                ));
             }
         }
-        headers
+        crate::traffic::build_headers_and_raw(pairs)
     }
 
     /// Send an upstream request and wait for the response headers (120s timeout).
@@ -1595,9 +1736,14 @@ impl<'a> Pipeline<'a> {
         &self,
         request_data: &RequestData,
     ) -> crate::Result<(UpstreamResponse, ConnectionTimingSnapshot)> {
-        let is_hop_by_hop_or_host = |key: &str| {
+        let is_hop_by_hop_or_host = |key: &str, value: &str| {
+            let lower = key.to_ascii_lowercase();
+            if lower == "te" {
+                // Preserve `TE: trailers` (required by strict gRPC / HTTP/2).
+                return !value.trim().eq_ignore_ascii_case("trailers");
+            }
             matches!(
-                key.to_ascii_lowercase().as_str(),
+                lower.as_str(),
                 "connection"
                     | "keep-alive"
                     | "transfer-encoding"
@@ -1606,7 +1752,6 @@ impl<'a> Pipeline<'a> {
                     | "proxy-connection"
                     | "proxy-authenticate"
                     | "proxy-authorization"
-                    | "te"
                     | "trailers"
                     | "host" // client sets Host / :authority from URI
             )
@@ -1626,8 +1771,8 @@ impl<'a> Pipeline<'a> {
                 })?;
 
                 let mut builder = http::Request::builder().method(method).uri(uri);
-                for (key, value) in &request_data.headers {
-                    if !is_hop_by_hop_or_host(key) {
+                for (key, value) in &request_data.header_pairs() {
+                    if !is_hop_by_hop_or_host(key, value) {
                         if let (Ok(name), Ok(val)) = (
                             http::header::HeaderName::from_bytes(key.as_bytes()),
                             http::header::HeaderValue::from_str(value),
@@ -1659,8 +1804,8 @@ impl<'a> Pipeline<'a> {
             .map_err(|e| Error::Proxy(format!("Invalid HTTP method: {}", e)))?;
         let mut req_builder = client.request(method, &request_data.url);
 
-        for (key, value) in &request_data.headers {
-            if !is_hop_by_hop_or_host(key) {
+        for (key, value) in &request_data.header_pairs() {
+            if !is_hop_by_hop_or_host(key, value) {
                 if let (Ok(name), Ok(val)) = (
                     reqwest::header::HeaderName::from_bytes(key.as_bytes()),
                     reqwest::header::HeaderValue::from_str(value),
@@ -1710,8 +1855,12 @@ impl<'a> Pipeline<'a> {
         http_version: Option<String>,
     ) -> crate::Result<(ResponseData, u64)> {
         let status_code = response.status().as_u16();
-        let response_headers = Self::extract_response_headers(response.headers());
-        let content_type = response_headers.get("content-type").cloned();
+        let (response_headers, response_raw_headers) =
+            Self::extract_response_headers(response.headers());
+        let content_type = response_headers
+            .get("content-type")
+            .or_else(|| response_headers.get("Content-Type"))
+            .cloned();
 
         let download_start = std::time::Instant::now();
         let body_bytes = match tokio::time::timeout(
@@ -1741,6 +1890,7 @@ impl<'a> Pipeline<'a> {
                 status_code,
                 status_message: None,
                 headers: response_headers,
+                raw_headers: response_raw_headers,
                 body,
                 content_type,
                 duration_ms: 0, // Set by caller
@@ -1777,7 +1927,20 @@ impl<'a> Pipeline<'a> {
     where
         W: tokio::io::AsyncWrite + Unpin,
     {
-        let response_bytes = self.build_response_bytes(response);
+        self.write_response_to_client_for_method(response, client_stream, false)
+            .await
+    }
+
+    pub async fn write_response_to_client_for_method<W>(
+        &self,
+        response: &ResponseData,
+        client_stream: &mut W,
+        is_head: bool,
+    ) -> crate::Result<()>
+    where
+        W: tokio::io::AsyncWrite + Unpin,
+    {
+        let response_bytes = self.build_response_bytes_for_method(response, is_head);
         client_stream
             .write_all(&response_bytes)
             .await
@@ -1803,6 +1966,7 @@ impl<'a> Pipeline<'a> {
             status_code: mock_response.status_code,
             status_message: None,
             headers: mock_response.headers.clone(),
+            raw_headers: Vec::new(),
             body: mock_response.body_bytes(),
             content_type: mock_response.headers.get("Content-Type").cloned(),
             duration_ms: mock_response.delay_ms.unwrap_or(0),
@@ -1815,6 +1979,16 @@ impl<'a> Pipeline<'a> {
 
     /// Build HTTP response bytes from ResponseData
     pub fn build_response_bytes(&self, response: &ResponseData) -> Vec<u8> {
+        self.build_response_bytes_for_method(response, false)
+    }
+
+    /// Build HTTP response bytes from ResponseData, respecting `HEAD` requests
+    /// (never emit a body or a fabricated `Content-Length: 0` for `HEAD`).
+    pub fn build_response_bytes_for_method(
+        &self,
+        response: &ResponseData,
+        is_head: bool,
+    ) -> Vec<u8> {
         let reason = response
             .status_message
             .as_deref()
@@ -1828,18 +2002,19 @@ impl<'a> Pipeline<'a> {
 
         // Add headers (skip any pre-existing Content-Length so we never emit
         // duplicate framing headers when mocks/scripts override the body).
-        for (key, value) in &response.headers {
-            if !key.eq_ignore_ascii_case("content-length") {
+        // For HEAD responses, preserve any upstream Content-Length header.
+        for (key, value) in &response.header_pairs() {
+            if is_head || !key.eq_ignore_ascii_case("content-length") {
                 bytes.extend(format!("{}: {}\r\n", key, value).as_bytes());
             }
         }
 
         // RFC 9112 §6.3: always emit Content-Length (including `Content-Length: 0`
         // for empty-body responses like CORS `OPTIONS 200 OK`) except for status
-        // codes that forbid a message body (1xx, 204, 304). Without it, browsers
-        // stall waiting for TCP EOF before sending the follow-up request.
-        let forbids_body =
-            (100..200).contains(&response.status_code) || matches!(response.status_code, 204 | 304);
+        // codes that forbid a message body (1xx, 204, 304) and HEAD responses.
+        let forbids_body = is_head
+            || (100..200).contains(&response.status_code)
+            || matches!(response.status_code, 204 | 304);
         if !forbids_body {
             let len = response.body.as_ref().map_or(0, |b| b.len());
             bytes.extend(format!("Content-Length: {}\r\n", len).as_bytes());
@@ -1862,7 +2037,7 @@ impl<'a> Pipeline<'a> {
     pub fn build_http_request(&self, request_data: &RequestData) -> Vec<u8> {
         let mut request = format!("{} {} HTTP/1.1\r\n", request_data.method, request_data.path);
 
-        for (key, value) in &request_data.headers {
+        for (key, value) in &request_data.header_pairs() {
             // Skip hop-by-hop headers and content-length (we recompute it
             // from the actual body to avoid mismatches when the body has
             // been modified by rewrites/breakpoints or decoded from chunked)
@@ -1909,7 +2084,7 @@ impl<'a> Pipeline<'a> {
         let status_message = parts.get(2).map(|s| s.to_string());
 
         // Parse headers
-        let mut headers = std::collections::HashMap::new();
+        let mut raw_pairs: Vec<(String, String)> = Vec::new();
         let mut content_type = None;
         let mut is_chunked = false;
         let mut content_length: Option<usize> = None;
@@ -1932,7 +2107,7 @@ impl<'a> Pipeline<'a> {
                     content_length = value.parse().ok();
                 }
 
-                headers.insert(key, value);
+                raw_pairs.push((key, value));
             }
         }
 
@@ -1949,9 +2124,10 @@ impl<'a> Pipeline<'a> {
                 // so the stored response is consistent (decoded body + no TE)
                 let decoded = Self::decode_chunked(raw_body);
                 // Remove Transfer-Encoding header (case-insensitive)
-                headers.retain(|k, _| !k.eq_ignore_ascii_case("transfer-encoding"));
+                raw_pairs.retain(|(k, _)| !k.eq_ignore_ascii_case("transfer-encoding"));
+                raw_pairs.retain(|(k, _)| !k.eq_ignore_ascii_case("content-length"));
                 // Add Content-Length based on decoded body
-                headers.insert("Content-Length".to_string(), decoded.len().to_string());
+                raw_pairs.push(("Content-Length".to_string(), decoded.len().to_string()));
                 Some(decoded)
             } else if let Some(cl) = content_length {
                 // Truncate to Content-Length in case extra data was read
@@ -1964,6 +2140,8 @@ impl<'a> Pipeline<'a> {
             None
         };
 
+        let (headers, raw_headers) = crate::traffic::build_headers_and_raw(raw_pairs);
+
         // Note: we do NOT decompress the body here. The raw compressed
         // body is stored with the Content-Encoding header preserved, so
         // the frontend can toggle between compressed and decompressed views.
@@ -1974,6 +2152,7 @@ impl<'a> Pipeline<'a> {
             status_code,
             status_message,
             headers,
+            raw_headers,
             body,
             content_type,
             duration_ms: 0, // Will be set by caller
@@ -1997,13 +2176,27 @@ impl<'a> Pipeline<'a> {
             None => return Some(body), // no encoding, return as-is
         };
 
+        const MAX_DECOMPRESSED_BYTES: usize = 128 * 1024 * 1024;
+        fn read_bounded<R: std::io::Read>(reader: R, hint: usize) -> std::io::Result<Vec<u8>> {
+            use std::io::Read;
+            let mut out = Vec::with_capacity(hint.min(1024 * 1024));
+            reader
+                .take((MAX_DECOMPRESSED_BYTES + 1) as u64)
+                .read_to_end(&mut out)?;
+            if out.len() > MAX_DECOMPRESSED_BYTES {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::InvalidData,
+                    "decompressed body exceeds maximum allowed size",
+                ));
+            }
+            Ok(out)
+        }
+
         let decompressed = match encoding {
             "gzip" | "x-gzip" => {
-                use std::io::Read;
-                let mut decoder = flate2::read::GzDecoder::new(&body[..]);
-                let mut out = Vec::with_capacity(body.len() * 4);
-                match decoder.read_to_end(&mut out) {
-                    Ok(_) => Some(out),
+                let decoder = flate2::read::GzDecoder::new(&body[..]);
+                match read_bounded(decoder, body.len().saturating_mul(4)) {
+                    Ok(out) => Some(out),
                     Err(e) => {
                         debug!("Failed to decompress gzip body: {}", e);
                         None
@@ -2011,17 +2204,19 @@ impl<'a> Pipeline<'a> {
                 }
             }
             "deflate" => {
-                use std::io::Read;
                 // Try zlib-wrapped deflate first (most common), then raw deflate
-                let mut out = Vec::with_capacity(body.len() * 4);
-                let result = flate2::read::ZlibDecoder::new(&body[..])
-                    .read_to_end(&mut out)
-                    .or_else(|_| {
-                        out.clear();
-                        flate2::read::DeflateDecoder::new(&body[..]).read_to_end(&mut out)
-                    });
+                let result = read_bounded(
+                    flate2::read::ZlibDecoder::new(&body[..]),
+                    body.len().saturating_mul(4),
+                )
+                .or_else(|_| {
+                    read_bounded(
+                        flate2::read::DeflateDecoder::new(&body[..]),
+                        body.len().saturating_mul(4),
+                    )
+                });
                 match result {
-                    Ok(_) => Some(out),
+                    Ok(out) => Some(out),
                     Err(e) => {
                         debug!("Failed to decompress deflate body: {}", e);
                         None
@@ -2029,11 +2224,9 @@ impl<'a> Pipeline<'a> {
                 }
             }
             "br" => {
-                let mut decoder = brotli::Decompressor::new(&body[..], 4096);
-                let mut out = Vec::with_capacity(body.len() * 4);
-                use std::io::Read;
-                match decoder.read_to_end(&mut out) {
-                    Ok(_) => Some(out),
+                let decoder = brotli::Decompressor::new(&body[..], 4096);
+                match read_bounded(decoder, body.len().saturating_mul(4)) {
+                    Ok(out) => Some(out),
                     Err(e) => {
                         debug!("Failed to decompress brotli body: {}", e);
                         None
@@ -2041,25 +2234,21 @@ impl<'a> Pipeline<'a> {
                 }
             }
             "zstd" => {
-                let mut decoder = match zstd::stream::read::Decoder::new(&body[..]) {
+                let decoder = match zstd::stream::read::Decoder::new(&body[..]) {
                     Ok(d) => Some(d),
                     Err(e) => {
                         debug!("Failed to create zstd decoder: {}", e);
                         None
                     }
                 };
-                match decoder.as_mut() {
-                    Some(dec) => {
-                        let mut out = Vec::with_capacity(body.len() * 4);
-                        use std::io::Read;
-                        match dec.read_to_end(&mut out) {
-                            Ok(_) => Some(out),
-                            Err(e) => {
-                                debug!("Failed to decompress zstd body: {}", e);
-                                None
-                            }
+                match decoder {
+                    Some(dec) => match read_bounded(dec, body.len().saturating_mul(4)) {
+                        Ok(out) => Some(out),
+                        Err(e) => {
+                            debug!("Failed to decompress zstd body: {}", e);
+                            None
                         }
-                    }
+                    },
                     None => None,
                 }
             }
@@ -2094,9 +2283,11 @@ impl<'a> Pipeline<'a> {
 
             // Parse chunk size (hex, may have extensions after ';')
             let size_str = std::str::from_utf8(&data[pos..line_end]).unwrap_or("");
-            let chunk_size =
-                usize::from_str_radix(size_str.split(';').next().unwrap_or("0").trim(), 16)
-                    .unwrap_or(0);
+            let size_hex = size_str.split(';').next().unwrap_or("").trim();
+            let chunk_size = match usize::from_str_radix(size_hex, 16) {
+                Ok(n) => n,
+                Err(_) => break,
+            };
 
             pos = line_end + 2; // skip \r\n after size
 
@@ -2104,8 +2295,14 @@ impl<'a> Pipeline<'a> {
                 break; // last chunk
             }
 
-            // Copy chunk data (bounded by available data)
-            let end = (pos + chunk_size).min(data.len());
+            // Copy chunk data using overflow-safe arithmetic.
+            let end = pos
+                .checked_add(chunk_size)
+                .unwrap_or(data.len())
+                .min(data.len());
+            if end < pos {
+                break;
+            }
             result.extend_from_slice(&data[pos..end]);
             pos = end;
 

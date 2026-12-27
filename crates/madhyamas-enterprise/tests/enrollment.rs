@@ -776,7 +776,17 @@ async fn test_enrollment_audit_events_recorded_without_secret_material() {
 #[tokio::test]
 async fn test_onboarding_steps_include_device_step() {
     let state = make_state().await;
-    let status = get_onboarding_status(State(state)).await;
+    let pool = sqlx::sqlite::SqlitePoolOptions::new()
+        .max_connections(1)
+        .connect(":memory:")
+        .await
+        .expect("pool");
+    let store = Arc::new(SqliteEnterpriseStore::new(pool).await.expect("store"))
+        as Arc<dyn EnterpriseStore>;
+    let status = get_onboarding_status(State(state), axum::Extension(store), None)
+        .await
+        .expect("onboarding status")
+        .0;
     let ids: Vec<&str> = status.steps.iter().map(|s| s.id.as_str()).collect();
     let device_pos = ids
         .iter()

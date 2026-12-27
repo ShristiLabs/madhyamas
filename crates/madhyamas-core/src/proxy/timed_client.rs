@@ -280,13 +280,7 @@ impl hyper::rt::Write for MaybeTlsStream {
 impl Connection for MaybeTlsStream {
     fn connected(&self) -> Connected {
         match self {
-            Self::Http(s) => {
-                let connected = Connected::new();
-                if let (Ok(remote), Ok(local)) = (s.inner().peer_addr(), s.inner().local_addr()) {
-                    let _ = (remote, local);
-                }
-                connected
-            }
+            Self::Http(_) => Connected::new(),
             Self::Https(s) => {
                 let connected = Connected::new();
                 if s.inner().get_ref().1.alpn_protocol() == Some(b"h2") {
@@ -309,28 +303,30 @@ pub struct TimedConnector {
 
 impl TimedConnector {
     fn new(connect_timeout: Duration) -> Self {
-        let mut root_store = rustls::RootCertStore::empty();
-        // Load OS native roots first (supports corporate/custom CAs installed
-        // in macOS Keychain / Linux trust stores); supplement with webpki-roots
-        // so minimal container images also work cleanly.
-        let native = rustls_native_certs::load_native_certs();
-        for cert in native.certs {
-            let _ = root_store.add(cert);
-        }
-        if root_store.is_empty() {
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        } else {
-            // Merge webpki-roots as well so public CAs always validate.
-            root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
-        }
+        static TIMED_TLS_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
+            std::sync::OnceLock::new();
+        let tls_config = TIMED_TLS_CONFIG
+            .get_or_init(|| {
+                let mut root_store = rustls::RootCertStore::empty();
+                // Load OS native roots first (supports corporate/custom CAs installed
+                // in macOS Keychain / Linux trust stores); supplement with webpki-roots
+                // so minimal container images also work cleanly.
+                let native = rustls_native_certs::load_native_certs();
+                for cert in native.certs {
+                    let _ = root_store.add(cert);
+                }
+                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
 
-        let mut tls_config = crate::tls::ring_client_builder()
-            .with_root_certificates(root_store)
-            .with_no_client_auth();
-        tls_config.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                let mut cfg = crate::tls::ring_client_builder()
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth();
+                cfg.alpn_protocols = vec![b"h2".to_vec(), b"http/1.1".to_vec()];
+                Arc::new(cfg)
+            })
+            .clone();
 
         Self {
-            tls_connector: TlsConnector::from(Arc::new(tls_config)),
+            tls_connector: TlsConnector::from(tls_config),
             connect_timeout,
         }
     }
@@ -351,7 +347,16 @@ impl Service<Uri> for TimedConnector {
         let timing = ACTIVE_TIMING.try_with(|t| t.clone()).ok();
 
         Box::pin(async move {
-            let is_https = uri.scheme_str() == Some("https");
+            let is_https = match uri.scheme_str() {
+                Some("https") => true,
+                Some("http") => false,
+                other => {
+                    return Err(io::Error::new(
+                        io::ErrorKind::InvalidInput,
+                        format!("Unsupported URI scheme: {:?}", other),
+                    ));
+                }
+            };
             let raw_host = uri.host().ok_or_else(|| {
                 io::Error::new(io::ErrorKind::InvalidInput, "URI is missing host")
             })?;
@@ -394,11 +399,27 @@ impl Service<Uri> for TimedConnector {
             };
 
             // 2. Initial Connection (TCP Handshake)
+            // Bound each individual IP attempt when multiple addresses exist so
+            // a blackholed IPv6 address cannot starve IPv4 fallback or TLS.
+            const PER_ADDR_CAP: Duration = Duration::from_secs(5);
             let tcp_start = Instant::now();
             let mut last_err = None;
             let mut connected_tcp = None;
-            for addr in addrs {
-                match tokio::time::timeout_at(deadline, TcpStream::connect(addr)).await {
+            let addr_count = addrs.len();
+            for (idx, addr) in addrs.into_iter().enumerate() {
+                let remaining = deadline.saturating_duration_since(tokio::time::Instant::now());
+                if remaining.is_zero() {
+                    return Err(io::Error::new(
+                        io::ErrorKind::TimedOut,
+                        format!("TCP connect timed out for {host}:{port}"),
+                    ));
+                }
+                let attempt_timeout = if idx + 1 < addr_count {
+                    remaining.min(PER_ADDR_CAP)
+                } else {
+                    remaining
+                };
+                match tokio::time::timeout(attempt_timeout, TcpStream::connect(addr)).await {
                     Ok(Ok(stream)) => {
                         let _ = stream.set_nodelay(true);
                         connected_tcp = Some(stream);
@@ -406,9 +427,9 @@ impl Service<Uri> for TimedConnector {
                     }
                     Ok(Err(e)) => last_err = Some(e),
                     Err(_) => {
-                        return Err(io::Error::new(
+                        last_err = Some(io::Error::new(
                             io::ErrorKind::TimedOut,
-                            format!("TCP connect timed out for {host}:{port}"),
+                            format!("TCP connect timed out for {addr}"),
                         ));
                     }
                 }

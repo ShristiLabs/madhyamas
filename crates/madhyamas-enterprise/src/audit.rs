@@ -158,8 +158,15 @@ pub struct AuditFilter {
 /// events asynchronously (fire-and-forget) and `query`/`get_audit_stats`/
 /// `clear` delegate to the store. An in-memory ring buffer is always kept as
 /// a fast recent-events cache.
+struct AuditInner {
+    events: Vec<AuditEvent>,
+    /// Tracks the latest event hash independently of the in-memory ring buffer
+    /// so hash chaining stays intact across restarts and `max_events == 0`.
+    last_hash: Option<String>,
+}
+
 pub struct AuditLogger {
-    events: Mutex<Vec<AuditEvent>>,
+    inner: Mutex<AuditInner>,
     max_events: usize,
     store: Option<Arc<dyn EnterpriseStore>>,
 }
@@ -177,7 +184,10 @@ impl AuditLogger {
     /// Create a new audit logger with the given in-memory ring buffer size.
     pub fn new(max_events: usize) -> Self {
         Self {
-            events: Mutex::new(Vec::new()),
+            inner: Mutex::new(AuditInner {
+                events: Vec::new(),
+                last_hash: None,
+            }),
             max_events,
             store: None,
         }
@@ -187,6 +197,32 @@ impl AuditLogger {
     pub fn with_store(mut self, store: Arc<dyn EnterpriseStore>) -> Self {
         self.store = Some(store);
         self
+    }
+
+    /// Seed the hash-chain head from the newest persisted audit event so new
+    /// events logged after a restart continue the existing chain instead of
+    /// resetting `prev_hash` to `None`.
+    pub async fn hydrate_last_hash(&self) {
+        let Some(ref store) = self.store else {
+            return;
+        };
+        let filter = AuditFilter {
+            limit: Some(1),
+            ..Default::default()
+        };
+        match store.query_audit_events(&filter).await {
+            Ok(events) => {
+                if let Some(latest) = events.into_iter().next() {
+                    let mut inner = self.inner.lock();
+                    if inner.last_hash.is_none() {
+                        inner.last_hash = latest.hash;
+                    }
+                }
+            }
+            Err(e) => {
+                tracing::warn!("Failed to hydrate audit hash chain head: {e}");
+            }
+        }
     }
 
     /// Compute the SHA-256 hash of an audit event's canonical fields.
@@ -212,22 +248,21 @@ impl AuditLogger {
     /// is computed and the event is persisted asynchronously
     /// (fire-and-forget). The in-memory ring buffer is always updated.
     pub fn log(&self, mut event: AuditEvent) {
-        // Compute hash chain: set prev_hash to the last in-memory event's
-        // hash, then compute this event's own hash.
+        // Compute prev_hash, hash, chain head update, and ring-buffer push
+        // under a single lock so concurrent loggers cannot fork the chain.
         {
-            let events = self.events.lock();
-            if let Some(last) = events.last() {
-                event.prev_hash = last.hash.clone();
+            let mut inner = self.inner.lock();
+            event.prev_hash = inner.last_hash.clone();
+            let hash = Self::compute_hash(&event);
+            event.hash = Some(hash.clone());
+            inner.last_hash = Some(hash);
+            if self.max_events > 0 {
+                while inner.events.len() >= self.max_events {
+                    inner.events.remove(0);
+                }
+                inner.events.push(event.clone());
             }
         }
-        event.hash = Some(Self::compute_hash(&event));
-
-        let mut events = self.events.lock();
-        if events.len() >= self.max_events {
-            events.remove(0);
-        }
-        events.push(event.clone());
-        drop(events);
 
         // Fire-and-forget persistence to the store.
         if let Some(ref store) = self.store {
@@ -249,8 +284,9 @@ impl AuditLogger {
 
     /// Query the in-memory ring buffer (synchronous, used as fallback).
     pub fn query_in_memory(&self, filter: &AuditFilter) -> Vec<AuditEvent> {
-        let events = self.events.lock();
-        events
+        let inner = self.inner.lock();
+        inner
+            .events
             .iter()
             .filter(|event| {
                 if let Some(ref event_type) = filter.event_type {
@@ -283,16 +319,18 @@ impl AuditLogger {
 
     /// Get all events from the in-memory ring buffer.
     pub fn all_events(&self) -> Vec<AuditEvent> {
-        self.events.lock().clone()
+        self.inner.lock().events.clone()
     }
 
     /// Clear all events. Delegates to the store when attached and also
-    /// clears the in-memory ring buffer.
+    /// clears the in-memory ring buffer and hash-chain head.
     pub async fn clear(&self) {
         if let Some(ref store) = self.store {
             let _ = store.clear_audit_events().await;
         }
-        self.events.lock().clear();
+        let mut inner = self.inner.lock();
+        inner.events.clear();
+        inner.last_hash = None;
     }
 
     /// Verify the hash chain of all persisted audit events.

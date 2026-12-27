@@ -186,8 +186,7 @@ export function matchesFilter(entry: TrafficEntry, filter: ActiveFilter): boolea
     case 'ends_with':
       return strValue.endsWith(filterValue)
     case 'regex':
-      try { return new RegExp(filter.value, 'i').test(String(value)) }
-      catch { return false }
+      return testCachedRegex(filter.value, String(value))
     case 'gt':
       return Number(value) > Number(filter.value)
     case 'lt':
@@ -199,6 +198,28 @@ export function matchesFilter(entry: TrafficEntry, filter: ActiveFilter): boolea
     default:
       return true
   }
+}
+
+const MAX_REGEX_CACHE = 64
+const MAX_REGEX_PATTERN_LEN = 256
+const regexCache = new Map<string, RegExp | null>()
+
+function testCachedRegex(pattern: string, input: string): boolean {
+  if (!pattern || pattern.length > MAX_REGEX_PATTERN_LEN) return false
+  let re = regexCache.get(pattern)
+  if (re === undefined) {
+    try {
+      re = new RegExp(pattern, 'i')
+    } catch {
+      re = null
+    }
+    if (regexCache.size >= MAX_REGEX_CACHE) {
+      const oldest = regexCache.keys().next().value
+      if (oldest !== undefined) regexCache.delete(oldest)
+    }
+    regexCache.set(pattern, re)
+  }
+  return re ? re.test(input) : false
 }
 
 export function applyFilters(entries: TrafficEntry[], filters: ActiveFilter[]): TrafficEntry[] {

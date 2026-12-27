@@ -92,6 +92,9 @@ pub fn is_private_ip(ip: &IpAddr) -> bool {
                 || ip.is_documentation()
         }
         IpAddr::V6(ip) => {
+            if let Some(v4) = ip.to_ipv4_mapped() {
+                return is_private_ip(&IpAddr::V4(v4));
+            }
             ip.is_loopback()
                 || ip.is_unspecified()
                 || ip.is_unicast_link_local()

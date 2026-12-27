@@ -90,6 +90,11 @@ impl AutoSaveManager {
             return;
         }
 
+        if !self.config.read().enabled {
+            debug!("Auto Save is disabled, not starting background task");
+            return;
+        }
+
         let (tx, rx) = oneshot::channel::<()>();
         *self.stop_token.write() = Some(tx);
 
@@ -98,15 +103,17 @@ impl AutoSaveManager {
             let config = manager.config.read().clone();
             if !config.enabled {
                 debug!("Auto Save is disabled, background task exiting");
+                *manager.stop_token.write() = None;
                 return;
             }
 
+            let interval_secs = config.interval_seconds.max(1);
             info!(
                 "Auto Save enabled: interval={}s, format={}, output_dir={}",
-                config.interval_seconds, config.export_format, config.output_dir
+                interval_secs, config.export_format, config.output_dir
             );
 
-            let mut interval = tokio::time::interval(Duration::from_secs(config.interval_seconds));
+            let mut interval = tokio::time::interval(Duration::from_secs(interval_secs));
             // Skip the immediate first tick so the first snapshot happens
             // after one full interval has elapsed.
             interval.tick().await;

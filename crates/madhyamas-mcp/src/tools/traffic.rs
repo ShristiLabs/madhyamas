@@ -33,17 +33,24 @@ pub(super) async fn get_traffic_filtered(
     api_url: &str,
     filter: TrafficFilter,
 ) -> Result<Value, McpError> {
-    let mut url = format!("{}/api/traffic", api_url);
+    let mut url = format!("{}/api/traffic", api_url.trim_end_matches('/'));
     let mut params = Vec::new();
 
     if let Some(ref f) = filter.filter {
-        params.push(("filter", f.clone()));
+        params.push(("url", f.clone()));
     }
     if let Some(ref m) = filter.method {
         params.push(("method", m.clone()));
     }
     if let Some(s) = filter.status {
-        params.push(("status", s.to_string()));
+        let code = match s {
+            2 => "2xx".to_string(),
+            3 => "3xx".to_string(),
+            4 => "4xx".to_string(),
+            5 => "5xx".to_string(),
+            other => other.to_string(),
+        };
+        params.push(("status_code", code));
     }
     if let Some(ref ft) = filter.file_type {
         params.push(("file_type", ft.clone()));
@@ -256,15 +263,40 @@ pub(super) fn format_traffic_summary(traffic: &Value) -> String {
     let mut summary = String::new();
     summary.push_str("# Traffic Summary\n\n");
 
-    if let Some(items) = traffic.as_array() {
+    let items = traffic.as_array().map(Vec::as_slice).or_else(|| {
+        traffic
+            .get("items")
+            .and_then(|v| v.as_array())
+            .map(Vec::as_slice)
+    });
+
+    if let Some(items) = items {
         summary.push_str(&format!("Total requests: {}\n\n", items.len()));
 
         for (i, entry) in items.iter().enumerate() {
             if let Some(obj) = entry.as_object() {
-                let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("?");
-                let url = obj.get("url").and_then(|v| v.as_str()).unwrap_or("?");
-                let status = obj.get("status_code").and_then(|v| v.as_u64()).unwrap_or(0);
-                let duration = obj.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
+                let req = obj.get("request").and_then(|v| v.as_object());
+                let resp = obj.get("response").and_then(|v| v.as_object());
+                let method = req
+                    .and_then(|r| r.get("method"))
+                    .or_else(|| obj.get("method"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let url = req
+                    .and_then(|r| r.get("url"))
+                    .or_else(|| obj.get("url"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("?");
+                let status = resp
+                    .and_then(|r| r.get("status_code"))
+                    .or_else(|| obj.get("status_code"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
+                let duration = resp
+                    .and_then(|r| r.get("duration_ms"))
+                    .or_else(|| obj.get("duration_ms"))
+                    .and_then(|v| v.as_u64())
+                    .unwrap_or(0);
 
                 summary.push_str(&format!(
                     "{}. **{}** {} - Status: {} ({}ms)\n",
@@ -274,29 +306,6 @@ pub(super) fn format_traffic_summary(traffic: &Value) -> String {
                     status,
                     duration
                 ));
-            }
-        }
-    } else if let Some(obj) = traffic.as_object() {
-        // Single entry
-        if let Some(items) = obj.get("items").and_then(|v| v.as_array()) {
-            summary.push_str(&format!("Total requests: {}\n\n", items.len()));
-
-            for (i, entry) in items.iter().enumerate() {
-                if let Some(obj) = entry.as_object() {
-                    let method = obj.get("method").and_then(|v| v.as_str()).unwrap_or("?");
-                    let url = obj.get("url").and_then(|v| v.as_str()).unwrap_or("?");
-                    let status = obj.get("status_code").and_then(|v| v.as_u64()).unwrap_or(0);
-                    let duration = obj.get("duration_ms").and_then(|v| v.as_u64()).unwrap_or(0);
-
-                    summary.push_str(&format!(
-                        "{}. **{}** {} - Status: {} ({}ms)\n",
-                        i + 1,
-                        method,
-                        url,
-                        status,
-                        duration
-                    ));
-                }
             }
         }
     }

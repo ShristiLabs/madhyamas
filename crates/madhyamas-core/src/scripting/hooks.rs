@@ -253,6 +253,7 @@ impl ScriptResponse {
             status_code: self.status_code,
             status_message: None,
             headers: self.headers.clone(),
+            raw_headers: Vec::new(),
             body: Some(self.body.as_bytes().to_vec()),
             content_type: self.headers.get("Content-Type").cloned(),
             duration_ms: 0,

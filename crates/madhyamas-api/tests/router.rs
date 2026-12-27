@@ -308,6 +308,7 @@ mod device_traffic_api {
             host: "device.example".to_string(),
             path: path.to_string(),
             headers: std::collections::HashMap::new(),
+            raw_headers: Vec::new(),
             body: None,
             content_type: None,
             http_version: Some("HTTP/1.1".to_string()),
@@ -585,6 +586,8 @@ async fn get_config_reports_proxy_tls_enabled_when_both_files_set() {
 /// bind-time property.
 #[tokio::test]
 async fn patch_config_snapshot_carries_read_only_proxy_tls() {
+    let tmp = tempfile::tempdir().expect("temp data dir");
+    std::env::set_var("MADHYAMAS_DATA_DIR", tmp.path());
     let store = TrafficStore::new(":memory:")
         .await
         .expect("in-memory store");

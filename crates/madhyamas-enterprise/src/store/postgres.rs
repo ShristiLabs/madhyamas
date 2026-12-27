@@ -50,6 +50,9 @@ impl PostgresEnterpriseStore {
         sqlx::query(SCHEMA_AUTH_SESSIONS).execute(&mut *tx).await?;
         sqlx::query(SCHEMA_AUDIT_EVENTS).execute(&mut *tx).await?;
         sqlx::query(SCHEMA_SECRETS).execute(&mut *tx).await?;
+        sqlx::query(SCHEMA_ONBOARDING_STATE)
+            .execute(&mut *tx)
+            .await?;
         tx.commit().await?;
         Ok(Self { pool })
     }
@@ -164,6 +167,13 @@ const SCHEMA_SECRETS: &str = "CREATE TABLE IF NOT EXISTS secrets (
     updated_at TEXT NOT NULL
 )";
 
+const SCHEMA_ONBOARDING_STATE: &str = "CREATE TABLE IF NOT EXISTS onboarding_state (
+    user_id TEXT PRIMARY KEY,
+    completed_steps TEXT NOT NULL,
+    skipped BOOLEAN NOT NULL DEFAULT FALSE,
+    updated_at TEXT NOT NULL
+)";
+
 #[async_trait]
 impl EnterpriseStore for PostgresEnterpriseStore {
     async fn set_secret(&self, name: &str, nonce: &str, ciphertext: &str) -> Result<()> {
@@ -197,6 +207,48 @@ impl EnterpriseStore for PostgresEnterpriseStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    async fn get_onboarding_state(&self, user_id: &str) -> Result<super::OnboardingStateRecord> {
+        let row: Option<(String, bool)> = sqlx::query_as(
+            "SELECT completed_steps, skipped FROM onboarding_state WHERE user_id = $1",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some((steps_json, skipped)) => {
+                let completed_steps: Vec<String> =
+                    serde_json::from_str(&steps_json).unwrap_or_default();
+                Ok(super::OnboardingStateRecord {
+                    completed_steps,
+                    skipped,
+                })
+            }
+            None => Ok(super::OnboardingStateRecord::default()),
+        }
+    }
+
+    async fn save_onboarding_state(
+        &self,
+        user_id: &str,
+        state: &super::OnboardingStateRecord,
+    ) -> Result<()> {
+        let steps_json = serde_json::to_string(&state.completed_steps)?;
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO onboarding_state (user_id, completed_steps, skipped, updated_at) \
+             VALUES ($1, $2, $3, $4) \
+             ON CONFLICT (user_id) DO UPDATE SET completed_steps = EXCLUDED.completed_steps, \
+             skipped = EXCLUDED.skipped, updated_at = EXCLUDED.updated_at",
+        )
+        .bind(user_id)
+        .bind(&steps_json)
+        .bind(state.skipped)
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn create_user(&self, user: &User, password_hash: &str) -> Result<()> {
@@ -364,6 +416,15 @@ impl EnterpriseStore for PostgresEnterpriseStore {
         let row: Option<ApiKeyRecord> =
             sqlx::query_as::<_, ApiKeyRecord>("SELECT * FROM api_keys WHERE key_hash = $1")
                 .bind(hash)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row)
+    }
+
+    async fn get_api_key_by_id(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
+        let row: Option<ApiKeyRecord> =
+            sqlx::query_as::<_, ApiKeyRecord>("SELECT * FROM api_keys WHERE id = $1")
+                .bind(id)
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row)
@@ -694,6 +755,14 @@ impl EnterpriseStore for PostgresEnterpriseStore {
     async fn revoke_session(&self, id: &str) -> Result<()> {
         sqlx::query("UPDATE auth_sessions SET revoked = TRUE WHERE id = $1")
             .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn revoke_user_sessions(&self, user_id: &str) -> Result<()> {
+        sqlx::query("UPDATE auth_sessions SET revoked = TRUE WHERE user_id = $1")
+            .bind(user_id)
             .execute(&self.pool)
             .await?;
         Ok(())

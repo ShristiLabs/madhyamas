@@ -38,6 +38,7 @@ impl SqliteEnterpriseStore {
         sqlx::query(SCHEMA_AUTH_SESSIONS).execute(&pool).await?;
         sqlx::query(SCHEMA_AUDIT_EVENTS).execute(&pool).await?;
         sqlx::query(SCHEMA_SECRETS).execute(&pool).await?;
+        sqlx::query(SCHEMA_ONBOARDING_STATE).execute(&pool).await?;
         // Phase 4e: add `hash` column to pre-existing audit_events tables.
         // ALTER TABLE ... ADD COLUMN is idempotent-safe via try/catch: if the
         // column already exists the error is ignored.
@@ -161,6 +162,13 @@ const SCHEMA_SECRETS: &str = "CREATE TABLE IF NOT EXISTS secrets (
     updated_at TEXT NOT NULL
 )";
 
+const SCHEMA_ONBOARDING_STATE: &str = "CREATE TABLE IF NOT EXISTS onboarding_state (
+    user_id TEXT PRIMARY KEY,
+    completed_steps TEXT NOT NULL,
+    skipped INTEGER NOT NULL DEFAULT 0,
+    updated_at TEXT NOT NULL
+)";
+
 #[async_trait]
 impl EnterpriseStore for SqliteEnterpriseStore {
     async fn set_secret(&self, name: &str, nonce: &str, ciphertext: &str) -> Result<()> {
@@ -194,6 +202,48 @@ impl EnterpriseStore for SqliteEnterpriseStore {
         .fetch_all(&self.pool)
         .await?;
         Ok(rows)
+    }
+
+    async fn get_onboarding_state(&self, user_id: &str) -> Result<super::OnboardingStateRecord> {
+        let row: Option<(String, i64)> = sqlx::query_as(
+            "SELECT completed_steps, skipped FROM onboarding_state WHERE user_id = ?",
+        )
+        .bind(user_id)
+        .fetch_optional(&self.pool)
+        .await?;
+        match row {
+            Some((steps_json, skipped)) => {
+                let completed_steps: Vec<String> =
+                    serde_json::from_str(&steps_json).unwrap_or_default();
+                Ok(super::OnboardingStateRecord {
+                    completed_steps,
+                    skipped: skipped != 0,
+                })
+            }
+            None => Ok(super::OnboardingStateRecord::default()),
+        }
+    }
+
+    async fn save_onboarding_state(
+        &self,
+        user_id: &str,
+        state: &super::OnboardingStateRecord,
+    ) -> Result<()> {
+        let steps_json = serde_json::to_string(&state.completed_steps)?;
+        let now = chrono::Utc::now().to_rfc3339();
+        sqlx::query(
+            "INSERT INTO onboarding_state (user_id, completed_steps, skipped, updated_at) \
+             VALUES (?, ?, ?, ?) \
+             ON CONFLICT(user_id) DO UPDATE SET completed_steps = excluded.completed_steps, \
+             skipped = excluded.skipped, updated_at = excluded.updated_at",
+        )
+        .bind(user_id)
+        .bind(&steps_json)
+        .bind(if state.skipped { 1i64 } else { 0i64 })
+        .bind(&now)
+        .execute(&self.pool)
+        .await?;
+        Ok(())
     }
 
     async fn create_user(&self, user: &User, password_hash: &str) -> Result<()> {
@@ -341,6 +391,15 @@ impl EnterpriseStore for SqliteEnterpriseStore {
         let row: Option<ApiKeyRecord> =
             sqlx::query_as::<_, ApiKeyRecord>("SELECT * FROM api_keys WHERE key_hash = ?")
                 .bind(hash)
+                .fetch_optional(&self.pool)
+                .await?;
+        Ok(row)
+    }
+
+    async fn get_api_key_by_id(&self, id: &str) -> Result<Option<ApiKeyRecord>> {
+        let row: Option<ApiKeyRecord> =
+            sqlx::query_as::<_, ApiKeyRecord>("SELECT * FROM api_keys WHERE id = ?")
+                .bind(id)
                 .fetch_optional(&self.pool)
                 .await?;
         Ok(row)
@@ -670,6 +729,14 @@ impl EnterpriseStore for SqliteEnterpriseStore {
     async fn revoke_session(&self, id: &str) -> Result<()> {
         sqlx::query("UPDATE auth_sessions SET revoked = 1 WHERE id = ?")
             .bind(id)
+            .execute(&self.pool)
+            .await?;
+        Ok(())
+    }
+
+    async fn revoke_user_sessions(&self, user_id: &str) -> Result<()> {
+        sqlx::query("UPDATE auth_sessions SET revoked = 1 WHERE user_id = ?")
+            .bind(user_id)
             .execute(&self.pool)
             .await?;
         Ok(())

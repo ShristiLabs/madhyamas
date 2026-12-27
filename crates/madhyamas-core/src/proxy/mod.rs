@@ -1,7 +1,7 @@
 //! HTTP/HTTPS Proxy Engine
 
 pub mod attribution;
-mod engine;
+pub(crate) mod engine;
 pub mod pipeline;
 pub mod socks;
 pub mod timed_client;

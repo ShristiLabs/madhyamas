@@ -103,11 +103,23 @@ export function clearAuthTokens(): void {
   }
 }
 
-/** Build a headers object, merging auth + caller-supplied headers. */
-function buildHeaders(init?: RequestInit): Record<string, string> {
+/** Returns true if a URL/path is relative or matches the current window origin. */
+function isSameOriginApi(path: string): boolean {
+  if (!path.startsWith('http://') && !path.startsWith('https://')) {
+    return true;
+  }
+  try {
+    return new URL(path).origin === window.location.origin;
+  } catch {
+    return false;
+  }
+}
+
+/** Build a headers object, merging auth (same-origin only) + caller-supplied headers. */
+function buildHeaders(init?: RequestInit, path?: string): Record<string, string> {
   const headers: Record<string, string> = {};
   const token = getAuthToken();
-  if (token) {
+  if (token && (!path || isSameOriginApi(path))) {
     headers['Authorization'] = `Bearer ${token}`;
   }
   const existing = init?.headers;
@@ -212,15 +224,15 @@ function getRefreshPromise(): Promise<boolean> {
   return refreshPromise;
 }
 
-/** Check response status and throw an `ApiError` on failure. Handles 401 with refresh+retry. */
-async function checkResponse(res: Response, retry?: () => Promise<Response>): Promise<void> {
+/** Check response status and throw an `ApiError` on failure. Handles 401 with refresh+retry and returns the effective `Response`. */
+async function checkResponse(res: Response, retry?: () => Promise<Response>): Promise<Response> {
   if (res.status === 401) {
     // Try to refresh the token and retry the original request once.
     if (retry) {
       const refreshed = await getRefreshPromise();
       if (refreshed) {
         const retryRes = await retry();
-        if (retryRes.ok) return;
+        if (retryRes.ok) return retryRes;
         if (retryRes.status !== 401) {
           const body = await retryRes.text().catch(() => '');
           throw new ApiError(retryRes.status, body);
@@ -236,30 +248,27 @@ async function checkResponse(res: Response, retry?: () => Promise<Response>): Pr
     const body = await res.text().catch(() => '');
     throw new ApiError(res.status, body);
   }
+  return res;
 }
 
 /** Perform a GET request and parse the response as JSON. */
 export async function apiGet<T>(path: string, init?: RequestInit): Promise<T> {
-  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init) });
-  const res = await doFetch();
-  await checkResponse(res, doFetch);
+  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init, path) });
+  const res = await checkResponse(await doFetch(), doFetch);
   return res.json() as Promise<T>;
 }
 
 /** Perform a GET request and return the response as text. */
 export async function apiGetText(path: string, init?: RequestInit): Promise<string> {
-  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init) });
-  const res = await doFetch();
-  await checkResponse(res, doFetch);
+  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init, path) });
+  const res = await checkResponse(await doFetch(), doFetch);
   return res.text();
 }
 
 /** Perform a GET request and return the raw `Response` (e.g. for blob downloads). */
 export async function apiGetRaw(path: string, init?: RequestInit): Promise<Response> {
-  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init) });
-  const res = await doFetch();
-  await checkResponse(res, doFetch);
-  return res;
+  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'GET', headers: buildHeaders(init, path) });
+  return checkResponse(await doFetch(), doFetch);
 }
 
 /** Perform a POST request with a JSON body and parse the response as JSON. */
@@ -267,11 +276,10 @@ export async function apiPost<T>(path: string, body?: unknown, init?: RequestIni
   const doFetch = () => fetchWithTimeout(buildUrl(path), {
     ...init,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...buildHeaders(init) },
+    headers: { 'Content-Type': 'application/json', ...buildHeaders(init, path) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  const res = await doFetch();
-  await checkResponse(res, doFetch);
+  const res = await checkResponse(await doFetch(), doFetch);
   if (res.status === 204) {
     return undefined as T;
   }
@@ -287,11 +295,10 @@ export async function apiPostVoid(path: string, body?: unknown, init?: RequestIn
   const doFetch = () => fetchWithTimeout(buildUrl(path), {
     ...init,
     method: 'POST',
-    headers: { 'Content-Type': 'application/json', ...buildHeaders(init) },
+    headers: { 'Content-Type': 'application/json', ...buildHeaders(init, path) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  const res = await doFetch();
-  await checkResponse(res, doFetch);
+  await checkResponse(await doFetch(), doFetch);
 }
 
 /** Perform a PUT request with a JSON body and parse the response as JSON. */
@@ -299,11 +306,10 @@ export async function apiPut<T>(path: string, body?: unknown, init?: RequestInit
   const doFetch = () => fetchWithTimeout(buildUrl(path), {
     ...init,
     method: 'PUT',
-    headers: { 'Content-Type': 'application/json', ...buildHeaders(init) },
+    headers: { 'Content-Type': 'application/json', ...buildHeaders(init, path) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  const res = await doFetch();
-  await checkResponse(res, doFetch);
+  const res = await checkResponse(await doFetch(), doFetch);
   if (res.status === 204) {
     return undefined as T;
   }
@@ -319,11 +325,10 @@ export async function apiPatch<T>(path: string, body?: unknown, init?: RequestIn
   const doFetch = () => fetchWithTimeout(buildUrl(path), {
     ...init,
     method: 'PATCH',
-    headers: { 'Content-Type': 'application/json', ...buildHeaders(init) },
+    headers: { 'Content-Type': 'application/json', ...buildHeaders(init, path) },
     body: body !== undefined ? JSON.stringify(body) : undefined,
   });
-  const res = await doFetch();
-  await checkResponse(res, doFetch);
+  const res = await checkResponse(await doFetch(), doFetch);
   if (res.status === 204) {
     return undefined as T;
   }
@@ -336,9 +341,8 @@ export async function apiPatch<T>(path: string, body?: unknown, init?: RequestIn
 
 /** Perform a DELETE request and parse the response as JSON (if any). */
 export async function apiDelete<T>(path: string, init?: RequestInit): Promise<T> {
-  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'DELETE', headers: buildHeaders(init) });
-  const res = await doFetch();
-  await checkResponse(res, doFetch);
+  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'DELETE', headers: buildHeaders(init, path) });
+  const res = await checkResponse(await doFetch(), doFetch);
   if (res.status === 204) {
     return undefined as T;
   }
@@ -351,9 +355,8 @@ export async function apiDelete<T>(path: string, init?: RequestInit): Promise<T>
 
 /** Perform a DELETE request without parsing the response. */
 export async function apiDeleteVoid(path: string, init?: RequestInit): Promise<void> {
-  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'DELETE', headers: buildHeaders(init) });
-  const res = await doFetch();
-  await checkResponse(res, doFetch);
+  const doFetch = () => fetchWithTimeout(buildUrl(path), { ...init, method: 'DELETE', headers: buildHeaders(init, path) });
+  await checkResponse(await doFetch(), doFetch);
 }
 
 /** Export the base URL for components that need raw URL construction. */

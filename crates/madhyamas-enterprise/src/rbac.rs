@@ -97,6 +97,7 @@ impl RbacManager {
             (ResourceType::Plugin, Permission::Execute),
             (ResourceType::Config, Permission::Read),
             (ResourceType::Config, Permission::Write),
+            (ResourceType::Config, Permission::Delete),
         ]
         .iter()
         .cloned()

@@ -25,7 +25,7 @@ const SCHEMA_SCRIPTS: &str = "CREATE TABLE IF NOT EXISTS scripts (
     created_at TEXT NOT NULL,
     modified_at TEXT NOT NULL,
     match_json TEXT,
-    on_error TEXT NOT NULL DEFAULT 'stop_chain',
+    on_error TEXT NOT NULL DEFAULT '\"stop_chain\"',
     env_grants TEXT NOT NULL DEFAULT '[]',
     secret_grants TEXT NOT NULL DEFAULT '[]'
 )";
@@ -102,16 +102,19 @@ impl PostgresScriptStore {
         for stmt in SCHEMA_INDEX_STMTS {
             sqlx::query(stmt).execute(&mut *tx).await?;
         }
-        // Best-effort migrations for pre-existing databases: add the
-        // grants columns (issue #87). Errors (column already exists) are
-        // ignored.
-        let _ = sqlx::query("ALTER TABLE scripts ADD COLUMN env_grants TEXT NOT NULL DEFAULT '[]'")
-            .execute(&mut *tx)
-            .await;
-        let _ =
-            sqlx::query("ALTER TABLE scripts ADD COLUMN secret_grants TEXT NOT NULL DEFAULT '[]'")
-                .execute(&mut *tx)
-                .await;
+        // Idempotent migrations for pre-existing databases (issue #87).
+        // `IF NOT EXISTS` avoids raising errors inside the PG transaction
+        // (which would otherwise trigger 25P02 and roll back all DDL).
+        sqlx::query(
+            "ALTER TABLE scripts ADD COLUMN IF NOT EXISTS env_grants TEXT NOT NULL DEFAULT '[]'",
+        )
+        .execute(&mut *tx)
+        .await?;
+        sqlx::query(
+            "ALTER TABLE scripts ADD COLUMN IF NOT EXISTS secret_grants TEXT NOT NULL DEFAULT '[]'",
+        )
+        .execute(&mut *tx)
+        .await?;
         tx.commit().await?;
         Ok(Self { pool })
     }
@@ -186,13 +189,14 @@ impl ScriptStoreBackend for PostgresScriptStore {
         sqlx::query(
             "INSERT INTO scripts
                 (id, name, description, source, hooks, enabled, priority, created_at, modified_at, match_json, on_error, env_grants, secret_grants)
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13)
              ON CONFLICT (id) DO UPDATE SET
                 name = EXCLUDED.name, description = EXCLUDED.description,
                 source = EXCLUDED.source, hooks = EXCLUDED.hooks,
                 enabled = EXCLUDED.enabled, priority = EXCLUDED.priority,
                 created_at = EXCLUDED.created_at, modified_at = EXCLUDED.modified_at,
-                match_json = EXCLUDED.match_json, on_error, env_grants, secret_grants = EXCLUDED.on_error, env_grants = EXCLUDED.env_grants, secret_grants = EXCLUDED.secret_grants",
+                match_json = EXCLUDED.match_json, on_error = EXCLUDED.on_error,
+                env_grants = EXCLUDED.env_grants, secret_grants = EXCLUDED.secret_grants",
         )
         .bind(&script.id)
         .bind(&script.name)

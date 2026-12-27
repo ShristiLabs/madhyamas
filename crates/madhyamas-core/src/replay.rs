@@ -217,6 +217,7 @@ impl ReplayManager {
                         host: String::new(),
                         path: String::new(),
                         headers: HashMap::new(),
+                        raw_headers: Vec::new(),
                         body: None,
                         content_type: None,
                         http_version: None,
@@ -286,6 +287,7 @@ impl ReplayManager {
                 host: String::new(),
                 path: String::new(),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 http_version: None,
@@ -395,8 +397,8 @@ impl ReplayManager {
 
         let status_code = response.status().as_u16();
 
-        // Extract headers
-        let mut headers = HashMap::new();
+        // Extract headers (preserving duplicates such as multiple Set-Cookie)
+        let mut raw_pairs = Vec::new();
         let mut content_type = None;
         for (name, value) in response.headers() {
             let name_lower = name.as_str().to_lowercase();
@@ -410,8 +412,9 @@ impl ReplayManager {
             if name_lower == "content-type" {
                 content_type = Some(val_str.clone());
             }
-            headers.insert(name.as_str().to_string(), val_str);
+            raw_pairs.push((name.as_str().to_string(), val_str));
         }
+        let (headers, raw_headers) = crate::traffic::build_headers_and_raw(raw_pairs);
 
         // Read full body (reqwest handles decompression)
         let body_bytes = response
@@ -429,6 +432,7 @@ impl ReplayManager {
             status_code,
             status_message: None,
             headers,
+            raw_headers,
             body,
             content_type,
             duration_ms: 0,
@@ -659,6 +663,7 @@ mod tests {
             host: "api.example.com".to_string(),
             path: "/users".to_string(),
             headers: HashMap::new(),
+            raw_headers: Vec::new(),
             body: None,
             content_type: None,
             http_version: None,
@@ -735,6 +740,7 @@ mod tests {
                 status_code: 200,
                 status_message: Some("OK".to_string()),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: Some(b"response body".to_vec()),
                 content_type: Some("text/plain".to_string()),
                 duration_ms: 150,
@@ -774,6 +780,7 @@ mod tests {
                 status_code: 201,
                 status_message: Some("Created".to_string()),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 duration_ms: 50,
@@ -913,6 +920,7 @@ mod tests {
                     h.insert("X-Old".to_string(), "old-value".to_string());
                     h
                 },
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 http_version: None,
@@ -1230,6 +1238,7 @@ mod tests {
                 status_code: 200,
                 status_message: Some("OK".to_string()),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 duration_ms,

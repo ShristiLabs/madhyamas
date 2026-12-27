@@ -636,10 +636,15 @@ impl McpServer {
                 }
                 "madhyamas://sessions" => {
                     let resp = client
-                        .get(format!("{}/api/sessions", api_url))
+                        .get(format!("{}/api/sessions", api_url.trim_end_matches('/')))
                         .send()
                         .await
                         .map_err(|e| McpError::Http(e.to_string()))?;
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(McpError::Http(format!("HTTP {}: {}", status, body)));
+                    }
                     let sessions: Value = resp
                         .json()
                         .await
@@ -653,10 +658,15 @@ impl McpServer {
                 }
                 "madhyamas://config" => {
                     let resp = client
-                        .get(format!("{}/api/config", api_url))
+                        .get(format!("{}/api/config", api_url.trim_end_matches('/')))
                         .send()
                         .await
                         .map_err(|e| McpError::Http(e.to_string()))?;
+                    if !resp.status().is_success() {
+                        let status = resp.status();
+                        let body = resp.text().await.unwrap_or_default();
+                        return Err(McpError::Http(format!("HTTP {}: {}", status, body)));
+                    }
                     let config: Value = resp
                         .json()
                         .await
@@ -787,7 +797,10 @@ impl McpServer {
             match name {
                 "debug-4xx" => {
                     let resp = client
-                        .get(format!("{}/api/traffic?status=4", api_url))
+                        .get(format!(
+                            "{}/api/traffic?status_code=4xx",
+                            api_url.trim_end_matches('/')
+                        ))
                         .send()
                         .await;
                     let context = match resp {
@@ -812,7 +825,10 @@ impl McpServer {
                 }
                 "debug-5xx" => {
                     let resp = client
-                        .get(format!("{}/api/traffic?status=5", api_url))
+                        .get(format!(
+                            "{}/api/traffic?status_code=5xx",
+                            api_url.trim_end_matches('/')
+                        ))
                         .send()
                         .await;
                     let context = match resp {
@@ -837,7 +853,10 @@ impl McpServer {
                 }
                 "find-auth-issues" => {
                     let resp = client
-                        .get(format!("{}/api/traffic?status=401", api_url))
+                        .get(format!(
+                            "{}/api/traffic?status_code=4xx",
+                            api_url.trim_end_matches('/')
+                        ))
                         .send()
                         .await;
                     let context = match resp {
@@ -862,7 +881,10 @@ impl McpServer {
                 }
                 "mock-missing-endpoint" => {
                     let resp = client
-                        .get(format!("{}/api/traffic?status=404", api_url))
+                        .get(format!(
+                            "{}/api/traffic?status_code=4xx",
+                            api_url.trim_end_matches('/')
+                        ))
                         .send()
                         .await;
                     let context = match resp {
@@ -1063,12 +1085,70 @@ struct HttpMcpState {
     key_scopes: Option<Vec<String>>,
 }
 
-/// Axum handler for MCP HTTP transport: accepts a JSON-RPC request body
-/// (single object or batch array) and returns the JSON-RPC response.
+fn is_loopback_host(value: &str) -> bool {
+    let trimmed = value.trim();
+    let host = if let Some(rest) = trimmed.strip_prefix('[') {
+        rest.split(']').next().unwrap_or("")
+    } else {
+        trimmed.split(':').next().unwrap_or("")
+    };
+    matches!(
+        host.to_ascii_lowercase().as_str(),
+        "localhost" | "127.0.0.1" | "::1"
+    )
+}
+
+/// Axum handler for MCP HTTP transport: enforces loopback Host/Origin checks
+/// (mitigating DNS rebinding) and optional `MADHYAMAS_MCP_HTTP_TOKEN` bearer
+/// auth, then dispatches single or batch JSON-RPC requests.
 async fn handle_http_request(
     axum::extract::State(state): axum::extract::State<HttpMcpState>,
+    headers: axum::http::HeaderMap,
     axum::Json(body): axum::Json<Value>,
-) -> axum::Json<Value> {
+) -> (axum::http::StatusCode, axum::Json<Value>) {
+    // Block DNS-rebinding attacks from arbitrary websites/hostnames.
+    if let Some(host) = headers
+        .get(axum::http::header::HOST)
+        .and_then(|v| v.to_str().ok())
+    {
+        if !is_loopback_host(host) {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(json!({ "error": "Forbidden Host header" })),
+            );
+        }
+    }
+    if let Some(origin) = headers
+        .get(axum::http::header::ORIGIN)
+        .and_then(|v| v.to_str().ok())
+    {
+        let origin_host = origin
+            .strip_prefix("http://")
+            .or_else(|| origin.strip_prefix("https://"))
+            .unwrap_or(origin);
+        if !is_loopback_host(origin_host) {
+            return (
+                axum::http::StatusCode::FORBIDDEN,
+                axum::Json(json!({ "error": "Forbidden Origin header" })),
+            );
+        }
+    }
+    // Optional bearer token protection for shared local environments.
+    if let Ok(expected) = std::env::var("MADHYAMAS_MCP_HTTP_TOKEN") {
+        if !expected.is_empty() {
+            let provided = headers
+                .get(axum::http::header::AUTHORIZATION)
+                .and_then(|v| v.to_str().ok())
+                .and_then(|s| s.strip_prefix("Bearer "));
+            if provided != Some(expected.as_str()) {
+                return (
+                    axum::http::StatusCode::UNAUTHORIZED,
+                    axum::Json(json!({ "error": "Unauthorized" })),
+                );
+            }
+        }
+    }
+
     // Support both single requests and batch arrays.
     if let Some(arr) = body.as_array() {
         let mut responses = Vec::new();
@@ -1089,15 +1169,21 @@ async fn handle_http_request(
                 responses.push(serde_json::to_value(resp).unwrap_or_default());
             }
         }
-        return axum::Json(Value::Array(responses));
+        return (
+            axum::http::StatusCode::OK,
+            axum::Json(Value::Array(responses)),
+        );
     }
     match serde_json::from_value::<JsonRpcRequest>(body.clone()) {
         Ok(request) => {
             if request.id.is_null() {
-                return axum::Json(Value::Null);
+                return (axum::http::StatusCode::OK, axum::Json(Value::Null));
             }
             let response = handle_http_request_async(request, &state).await;
-            axum::Json(serde_json::to_value(response).unwrap_or_default())
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::to_value(response).unwrap_or_default()),
+            )
         }
         Err(e) => {
             let response = McpServer::error_response(
@@ -1106,7 +1192,10 @@ async fn handle_http_request(
                 "Parse error",
                 Some(json!({ "details": e.to_string() })),
             );
-            axum::Json(serde_json::to_value(response).unwrap_or_default())
+            (
+                axum::http::StatusCode::OK,
+                axum::Json(serde_json::to_value(response).unwrap_or_default()),
+            )
         }
     }
 }

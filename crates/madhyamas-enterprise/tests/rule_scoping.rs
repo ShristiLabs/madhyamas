@@ -1203,6 +1203,7 @@ async fn mock_analytics_hide_global_rule_activity_from_agents() {
         host: "example.com".to_string(),
         path: "/".to_string(),
         headers: Default::default(),
+        raw_headers: Vec::new(),
         body: None,
         content_type: None,
         http_version: None,

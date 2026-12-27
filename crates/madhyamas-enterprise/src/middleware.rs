@@ -420,6 +420,13 @@ pub async fn auth_middleware(
     if let Some(key) = api_key_header.or(api_key_query) {
         match state.validate_api_key(&key).await {
             Ok(api_key_auth) => {
+                // Reject keys belonging to disabled/suspended/deleted users.
+                match store.get_user(&api_key_auth.user_id).await {
+                    Ok(Some(owner)) if owner.status == crate::user::UserStatus::Active => {}
+                    Ok(Some(_)) => return unauthorized("API key owner account is not active"),
+                    Ok(None) => return unauthorized("API key owner not found"),
+                    Err(_) => return unauthorized("API key owner lookup failed"),
+                }
                 // Feature-scope enforcement for API key auth (issue #107).
                 // Legacy grants are expanded to their taxonomy equivalents
                 // first (see `effective_scopes`).
@@ -519,32 +526,39 @@ pub async fn auth_middleware(
 
     match state.validate_jwt(&token) {
         Ok(claims) => {
-            // Session idle timeout: if the JWT carries a session ID, check
-            // the session's last_activity in the store.
-            if let Some(ref sid) = claims.sid {
-                match store.get_session(sid).await {
-                    Ok(Some(session)) => {
-                        if session.revoked {
-                            return unauthorized("Session revoked");
-                        }
-                        if let Ok(parsed) =
-                            chrono::DateTime::parse_from_rfc3339(&session.last_activity)
-                        {
-                            let last = parsed.with_timezone(&chrono::Utc);
-                            let idle_secs =
-                                chrono::Utc::now().signed_duration_since(last).num_seconds();
-                            if idle_secs > state.session_idle_timeout_secs() as i64 {
-                                let _ = store.revoke_session(sid).await;
-                                return unauthorized("Session idle timeout exceeded");
-                            }
-                        }
-                        let _ = store.update_session_activity(sid).await;
+            // Require a persisted session ID so JWT revocation and idle
+            // timeout cannot be bypassed by minting/presenting sid: null.
+            let sid = match claims.sid {
+                Some(ref s) if !s.is_empty() => s,
+                _ => return unauthorized("Missing session identifier"),
+            };
+            match store.get_session(sid).await {
+                Ok(Some(session)) => {
+                    if session.revoked {
+                        return unauthorized("Session revoked");
                     }
-                    Ok(None) => {
-                        return unauthorized("Session not found");
+                    if let Ok(exp) = chrono::DateTime::parse_from_rfc3339(&session.expires_at) {
+                        if chrono::Utc::now() > exp.with_timezone(&chrono::Utc) {
+                            let _ = store.revoke_session(sid).await;
+                            return unauthorized("Session expired");
+                        }
                     }
-                    Err(_) => return unauthorized("Session lookup failed"),
+                    if let Ok(parsed) = chrono::DateTime::parse_from_rfc3339(&session.last_activity)
+                    {
+                        let last = parsed.with_timezone(&chrono::Utc);
+                        let idle_secs =
+                            chrono::Utc::now().signed_duration_since(last).num_seconds();
+                        if idle_secs > state.session_idle_timeout_secs() as i64 {
+                            let _ = store.revoke_session(sid).await;
+                            return unauthorized("Session idle timeout exceeded");
+                        }
+                    }
+                    let _ = store.update_session_activity(sid).await;
                 }
+                Ok(None) => {
+                    return unauthorized("Session not found");
+                }
+                Err(_) => return unauthorized("Session lookup failed"),
             }
             let auth_user = AuthUser {
                 user_id: claims.sub.clone(),

@@ -153,8 +153,8 @@ export function useTraffic(
   } = useQuery({
     queryKey: ["traffic", filter],
     queryFn: () => fetchTraffic(filter),
-    refetchInterval: useWsMode ? false : pollingInterval, // Disable polling when using WebSocket
-    enabled: !useWsMode, // Only fetch when not using WebSocket
+    refetchInterval: useWsMode && isConnected ? false : pollingInterval, // Fall back to polling if WS drops
+    enabled: !useWsMode || !isConnected, // Poll when WS mode is off or disconnected
   });
 
   // Convert WebSocket snapshots to TrafficEntry format

@@ -39,7 +39,14 @@ use std::collections::HashMap;
 use std::path::PathBuf;
 use std::time::Instant;
 use tracing::{debug, warn};
-use wasmtime::{Caller, Config, Engine, Linker, Memory, Module, Store, TypedFunc};
+use wasmtime::{
+    Caller, Config, Engine, Linker, Memory, Module, Store, StoreLimits, StoreLimitsBuilder,
+    TypedFunc,
+};
+
+const MAX_LOG_LINES: usize = 256;
+const MAX_LOG_LINE_BYTES: usize = 4096;
+const MAX_MEMORY_BYTES: usize = 256 * 1024 * 1024;
 
 /// Per-invocation host state, shared between the host functions linked into
 /// the WASM instance and the post-invocation result collection.
@@ -47,6 +54,8 @@ use wasmtime::{Caller, Config, Engine, Linker, Memory, Module, Store, TypedFunc}
 pub struct HostState {
     /// Log lines emitted by the guest via the `log` host function.
     pub logs: Vec<String>,
+    /// Hard memory/table/instance limiter enforced by wasmtime.
+    pub limits: StoreLimits,
 }
 
 /// Packed (ptr, len) returned by guest functions, encoded as a single `i64`.
@@ -94,8 +103,10 @@ impl WasmRuntime {
     /// Create a new runtime with the default engine configuration.
     pub fn new() -> crate::Result<Self> {
         let mut config = Config::new();
+        // Enable instruction fuel metering so plugin CPU limits are enforced.
+        config.consume_fuel(true);
         // Cap linear memory reservation at 256 MiB as a hard host-side ceiling.
-        config.memory_reservation(256 * 1024 * 1024);
+        config.memory_reservation(MAX_MEMORY_BYTES as u64);
         let engine = Engine::new(&config).map_err(wt_err)?;
 
         let mut linker: Linker<HostState> = Linker::new(&engine);
@@ -107,14 +118,20 @@ impl WasmRuntime {
                 "env",
                 "log",
                 |mut caller: Caller<'_, HostState>, level: i32, ptr: i32, len: i32| {
+                    if ptr < 0 || len < 0 {
+                        return;
+                    }
+                    if caller.data().logs.len() >= MAX_LOG_LINES {
+                        return;
+                    }
                     let Some(mem) = caller.get_export("memory").and_then(|e| e.into_memory())
                     else {
                         return;
                     };
                     let data = mem.data(&caller);
-                    let start = ptr as usize;
-                    let end = start.saturating_add(len as usize).min(data.len());
-                    let start = start.min(data.len());
+                    let start = (ptr as usize).min(data.len());
+                    let bounded_len = (len as usize).min(MAX_LOG_LINE_BYTES);
+                    let end = start.saturating_add(bounded_len).min(data.len());
                     let bytes = &data[start..end];
                     let msg = String::from_utf8_lossy(bytes).to_string();
                     let level_str = match level {
@@ -211,7 +228,19 @@ impl WasmRuntime {
         };
 
         let fuel = plugin.manifest.fuel_limit;
-        let mut store = Store::new(&self.engine, HostState::default());
+        let max_mem_bytes = (plugin.manifest.max_memory_pages as usize)
+            .saturating_mul(65_536)
+            .clamp(65_536, MAX_MEMORY_BYTES);
+        let host_state = HostState {
+            logs: Vec::new(),
+            limits: StoreLimitsBuilder::new()
+                .memory_size(max_mem_bytes)
+                .instances(4)
+                .tables(4)
+                .build(),
+        };
+        let mut store = Store::new(&self.engine, host_state);
+        store.limiter(|s| &mut s.limits);
         if store.set_fuel(fuel).is_err() {
             warn!("could not set fuel for plugin {}", plugin.manifest.id);
         }

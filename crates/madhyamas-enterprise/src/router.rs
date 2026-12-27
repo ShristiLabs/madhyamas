@@ -63,7 +63,21 @@ pub fn create_enterprise_router(
             middleware::require_permission_middleware,
         ));
 
-    // Audit routes: read for everyone authenticated, clear requires admin.
+    // Audit read/export routes require admin Config:Read permission.
+    let audit_read_routes = Router::new()
+        .route("/audit", get(handlers::get_audit_events))
+        .route("/audit/stats", get(handlers::get_audit_stats))
+        .route("/audit/export", get(handlers::export_audit_events))
+        .layer(from_fn_with_state(
+            middleware::PermissionState {
+                rbac: rbac.clone(),
+                resource_type: ResourceType::Config,
+                permission: Permission::Read,
+            },
+            middleware::require_permission_middleware,
+        ));
+
+    // Audit clear requires admin Config:Delete permission.
     let audit_clear_routes = Router::new().route(
         "/audit/clear",
         delete(handlers::clear_audit_events).layer(from_fn_with_state(
@@ -130,9 +144,7 @@ pub fn create_enterprise_router(
         .route("/rbac/permissions", get(handlers::get_permissions))
         .route("/rbac/check", post(handlers::check_permission))
         // Audit Logs
-        .route("/audit", get(handlers::get_audit_events))
-        .route("/audit/stats", get(handlers::get_audit_stats))
-        .route("/audit/export", get(handlers::export_audit_events))
+        .merge(audit_read_routes)
         .merge(audit_clear_routes)
         // Onboarding
         .route("/onboarding", get(handlers::get_onboarding_status))

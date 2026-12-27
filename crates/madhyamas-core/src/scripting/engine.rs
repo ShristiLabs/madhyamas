@@ -90,6 +90,14 @@ impl JsEngine {
     ) -> ScriptResult {
         let start = Instant::now();
         let mut ctx = Context::default();
+        // Enforce VM loop, recursion, and stack limits so runaway scripts
+        // fail promptly instead of hanging or overflowing the stack.
+        {
+            let limits = ctx.runtime_limits_mut();
+            limits.set_loop_iteration_limit(1_000_000);
+            limits.set_recursion_limit(256);
+            limits.set_stack_size_limit(16 * 1024);
+        }
 
         // 1. Register the console preamble and host utility globals.
         if let Err(e) = register_globals(&mut ctx, config) {
@@ -679,10 +687,17 @@ fn read_console(ctx: &mut Context) -> Vec<String> {
     let length = arr
         .get(js_string!("length"), ctx)
         .ok()
-        .and_then(|v| v.as_number().map(|n| n as usize))
+        .and_then(|v| v.as_number())
+        .map(|n| {
+            if n.is_finite() && n > 0.0 {
+                (n as usize).min(10_000)
+            } else {
+                0
+            }
+        })
         .unwrap_or(0);
 
-    let mut out = Vec::with_capacity(length);
+    let mut out = Vec::with_capacity(length.min(256));
     for i in 0..length {
         if let Ok(elem) = arr.get(i as u32, ctx) {
             let s = elem

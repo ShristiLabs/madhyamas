@@ -218,11 +218,10 @@ jobs:
       - name: Install Rust toolchain
         uses: dtolnay/rust-toolchain@stable
 
-      - name: Install cargo-binstall
-        uses: cargo-bins/cargo-binstall@main
-
       - name: Install cargo-audit (pre-built binary)
-        run: cargo binstall cargo-audit --no-confirm
+        uses: taiki-e/install-action@v2
+        with:
+          tool: cargo-audit
 
       # cargo audit reads Cargo.lock — one run covers all feature tiers.
       # (The former second run was byte-identical to the first.)
@@ -250,7 +249,7 @@ jobs:
 
       - name: NPM audit
         working-directory: web
-        run: npm audit --audit-level=high || true
+        run: npm audit --omit=dev --audit-level=high
 
   # =============================================================================
   # Docker build test — both tiers via BUILD_TIER build-arg
@@ -423,11 +422,11 @@ jobs:
 
       - name: Build binary (enterprise tier — ci-release profile)
         if: matrix.tier == 'enterprise'
-        run: cargo build --profile ci-release --target ${{ matrix.target }} -p madhyamas
+        run: cargo build --profile ci-release --features embedded-assets --target ${{ matrix.target }} -p madhyamas
 
       - name: Build binary (oss tier — ci-release profile, no default features)
         if: matrix.tier == 'oss'
-        run: cargo build --profile ci-release --no-default-features --target ${{ matrix.target }} -p madhyamas
+        run: cargo build --profile ci-release --no-default-features --features grpc,scripting,plugins,wasm-runtime,embedded-assets --target ${{ matrix.target }} -p madhyamas
 
       - name: Package (Unix)
         if: matrix.os != 'windows-latest'

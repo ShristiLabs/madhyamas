@@ -210,15 +210,23 @@ export function AppHeader({ isDark, onToggleTheme, tierInfo }: AppHeaderProps) {
           </DropdownMenuTrigger>
           <DropdownMenuContent align="end">
             <DropdownMenuLabel>Links</DropdownMenuLabel>
-            <DropdownMenuItem onClick={() => window.open(DOCS_URL, "_blank")}>
+            <DropdownMenuItem onClick={() => window.open(DOCS_URL, "_blank", "noopener,noreferrer")}>
               <BookOpen className="mr-2 h-3.5 w-3.5" /> Documentation
               <ExternalLink className="ml-auto h-3 w-3 text-muted-foreground" />
             </DropdownMenuItem>
-            <DropdownMenuItem onClick={() => window.open("https://windsurf.com/support", "_blank")}>
+            <DropdownMenuItem
+              onClick={() =>
+                window.open("https://github.com/ShristiLabs/madhyamas/issues", "_blank", "noopener,noreferrer")
+              }
+            >
               <HelpCircle className="mr-2 h-3.5 w-3.5" /> Support
             </DropdownMenuItem>
             <DropdownMenuSeparator />
-            <DropdownMenuItem onClick={() => window.open("https://github.com", "_blank")}>
+            <DropdownMenuItem
+              onClick={() =>
+                window.open("https://github.com/ShristiLabs/madhyamas", "_blank", "noopener,noreferrer")
+              }
+            >
               <Github className="mr-2 h-3.5 w-3.5" /> Source
             </DropdownMenuItem>
           </DropdownMenuContent>

@@ -16,13 +16,37 @@ use std::sync::Arc;
 // ============== gRPC Handlers ==============
 
 /// Get all gRPC connections
-pub async fn get_grpc_connections(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.grpc_manager.get_connections())
+pub async fn get_grpc_connections(
+    State(state): State<Arc<AppState>>,
+    device_scope: Option<axum::Extension<crate::auth::DeviceScope>>,
+) -> impl IntoResponse {
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Device-scoped keys cannot access unscoped gRPC connections"
+            })),
+        )
+            .into_response();
+    }
+    Json(state.grpc_manager.get_connections()).into_response()
 }
 
 /// Get all gRPC streams
-pub async fn get_grpc_streams(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.grpc_manager.get_streams())
+pub async fn get_grpc_streams(
+    State(state): State<Arc<AppState>>,
+    device_scope: Option<axum::Extension<crate::auth::DeviceScope>>,
+) -> impl IntoResponse {
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Device-scoped keys cannot access unscoped gRPC streams"
+            })),
+        )
+            .into_response();
+    }
+    Json(state.grpc_manager.get_streams()).into_response()
 }
 
 /// Query parameters for gRPC frames
@@ -41,8 +65,18 @@ pub struct GrpcFilterQuery {
 /// Get gRPC frames with filtering
 pub async fn get_grpc_frames(
     State(state): State<Arc<AppState>>,
+    device_scope: Option<axum::Extension<crate::auth::DeviceScope>>,
     Query(query): Query<GrpcFilterQuery>,
 ) -> impl IntoResponse {
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Device-scoped keys cannot access unscoped gRPC frames"
+            })),
+        )
+            .into_response();
+    }
     let filter = GrpcFilter {
         service: query.service,
         method: query.method,
@@ -60,12 +94,24 @@ pub async fn get_grpc_frames(
         offset: query.offset,
         status_code: query.status_code,
     };
-    Json(state.grpc_manager.get_frames(&filter))
+    Json(state.grpc_manager.get_frames(&filter)).into_response()
 }
 
 /// Get gRPC statistics
-pub async fn get_grpc_stats(State(state): State<Arc<AppState>>) -> impl IntoResponse {
-    Json(state.grpc_manager.stats())
+pub async fn get_grpc_stats(
+    State(state): State<Arc<AppState>>,
+    device_scope: Option<axum::Extension<crate::auth::DeviceScope>>,
+) -> impl IntoResponse {
+    if device_scope.is_some() {
+        return (
+            StatusCode::FORBIDDEN,
+            Json(serde_json::json!({
+                "error": "Device-scoped keys cannot access unscoped gRPC stats"
+            })),
+        )
+            .into_response();
+    }
+    Json(state.grpc_manager.stats()).into_response()
 }
 
 /// Clear all gRPC frames
@@ -136,6 +182,12 @@ pub async fn create_script(
     script.match_filter = req.match_filter;
     if let Some(on_error) = req.on_error {
         script.on_error = on_error;
+    }
+    if let Some(env_grants) = req.env_grants {
+        script.env_grants = env_grants;
+    }
+    if let Some(secret_grants) = req.secret_grants {
+        script.secret_grants = secret_grants;
     }
     let id = state.script_runtime.register_script(script.clone());
     (
@@ -343,8 +395,21 @@ pub async fn match_preview_scripts(
 /// Route: `GET /api/traffic/{id}/script-traces`
 pub async fn get_traffic_script_traces(
     State(state): State<Arc<AppState>>,
+    device_scope: Option<axum::Extension<crate::auth::DeviceScope>>,
     Path(id): Path<String>,
 ) -> impl IntoResponse {
+    if let Some(ref scope) = device_scope {
+        match state.traffic_store.get_by_id(&id).await {
+            Ok(Some(entry)) if entry.device_id.as_deref() == Some(scope.device_id.as_str()) => {}
+            _ => {
+                return (
+                    StatusCode::NOT_FOUND,
+                    Json(serde_json::json!({ "error": "Traffic entry not found" })),
+                )
+                    .into_response();
+            }
+        }
+    }
     let traces = state
         .script_runtime
         .get_executions_for_traffic_entry(&id, 200)
@@ -482,7 +547,11 @@ pub async fn get_script_history(
                 .script_runtime
                 .get_script_history(&id, query.limit.unwrap_or(50))
                 .await;
-            Json(history).into_response()
+            let mut val = serde_json::to_value(history).unwrap_or_else(|_| serde_json::json!([]));
+            if let Some(redactor) = state.redactor() {
+                redactor.redact_json(&mut val);
+            }
+            Json(val).into_response()
         }
         None => (
             StatusCode::NOT_FOUND,
@@ -1140,7 +1209,36 @@ pub async fn scaffold_plugin(Json(body): Json<serde_json::Value>) -> impl IntoRe
 
     let (template_id, name, output_dir) = match (template, name) {
         (Some(t), Some(n)) => match TemplateId::from_id(t) {
-            Some(id) => (id, n.to_string(), std::path::PathBuf::from(output)),
+            Some(id) => {
+                let valid_name = !n.is_empty()
+                    && n.len() <= 64
+                    && n.chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+                if !valid_name {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": "invalid plugin name (use 1-64 ASCII letters, digits, '-' or '_')"
+                        })),
+                    )
+                        .into_response();
+                }
+                let out_path = std::path::PathBuf::from(output);
+                if output.contains('\0')
+                    || out_path
+                        .components()
+                        .any(|c| matches!(c, std::path::Component::ParentDir))
+                {
+                    return (
+                        StatusCode::BAD_REQUEST,
+                        Json(serde_json::json!({
+                            "error": "invalid output directory (must not contain '..' or null bytes)"
+                        })),
+                    )
+                        .into_response();
+                }
+                (id, n.to_string(), out_path)
+            }
             None => {
                 return (
                     StatusCode::BAD_REQUEST,

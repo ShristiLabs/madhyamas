@@ -1,8 +1,9 @@
 # Development Dockerfile with hot reload support
 
-FROM rust:1.94-slim
+FROM rust:1.101-slim
 
 RUN apt-get update && apt-get install -y \
+    git \
     pkg-config \
     libssl-dev \
     nodejs \
@@ -14,24 +15,35 @@ RUN cargo install cargo-watch
 
 WORKDIR /app
 
-# Copy workspace files
+# Copy workspace files (all workspace crates)
 COPY Cargo.toml Cargo.lock ./
 COPY crates/madhyamas-core/Cargo.toml ./crates/madhyamas-core/
 COPY crates/madhyamas-api/Cargo.toml ./crates/madhyamas-api/
 COPY crates/madhyamas-cli/Cargo.toml ./crates/madhyamas-cli/
 COPY crates/madhyamas-mcp/Cargo.toml ./crates/madhyamas-mcp/
+COPY crates/madhyamas-enterprise/Cargo.toml ./crates/madhyamas-enterprise/
+COPY crates/madhyamas-plugin-sdk/Cargo.toml ./crates/madhyamas-plugin-sdk/
+COPY crates/madhyamas-test-utils/Cargo.toml ./crates/madhyamas-test-utils/
 COPY crates/madhyamas/Cargo.toml ./crates/madhyamas/
 
-# Pre-build dependencies
-RUN mkdir -p crates/madhyamas/src crates/madhyamas-core/src crates/madhyamas-api/src crates/madhyamas-cli/src crates/madhyamas-mcp/src
-RUN echo "fn main() {}" > crates/madhyamas/src/main.rs
-RUN echo "fn main() {}" > crates/madhyamas-core/src/lib.rs
-RUN echo "fn main() {}" > crates/madhyamas-api/src/lib.rs
-RUN echo "fn main() {}" > crates/madhyamas-cli/src/main.rs
-RUN echo "pub fn dummy() {}" > crates/madhyamas-cli/src/lib.rs
-RUN echo "pub fn dummy() {}" > crates/madhyamas-mcp/src/lib.rs
-RUN echo "fn main() {}" > crates/madhyamas-mcp/src/main.rs
-RUN cargo build && rm -rf target/debug/deps
+# Pre-build dependencies (requires BuildKit secret licensing_token for private licensing-core)
+RUN mkdir -p crates/madhyamas/src crates/madhyamas-core/src crates/madhyamas-api/src crates/madhyamas-cli/src crates/madhyamas-mcp/src crates/madhyamas-enterprise/src crates/madhyamas-plugin-sdk/src crates/madhyamas-test-utils/src \
+    && echo "fn main() {}" > crates/madhyamas/src/main.rs \
+    && echo "fn main() {}" > crates/madhyamas-core/src/lib.rs \
+    && echo "fn main() {}" > crates/madhyamas-api/src/lib.rs \
+    && echo "fn main() {}" > crates/madhyamas-cli/src/main.rs \
+    && echo "pub fn dummy() {}" > crates/madhyamas-cli/src/lib.rs \
+    && echo "pub fn dummy() {}" > crates/madhyamas-mcp/src/lib.rs \
+    && echo "fn main() {}" > crates/madhyamas-mcp/src/main.rs \
+    && echo "pub fn dummy() {}" > crates/madhyamas-enterprise/src/lib.rs \
+    && echo "pub fn dummy() {}" > crates/madhyamas-plugin-sdk/src/lib.rs \
+    && echo "pub fn dummy() {}" > crates/madhyamas-test-utils/src/lib.rs
+RUN --mount=type=secret,id=licensing_token \
+    TOKEN=$(cat /run/secrets/licensing_token) && \
+    git config --global url."https://x-access-token:${TOKEN}@github.com/".insteadOf "https://github.com/" && \
+    cargo build && \
+    git config --global --unset-all url."https://x-access-token:${TOKEN}@github.com/".insteadOf && \
+    rm -rf target/debug/deps
 
 # Copy source files
 COPY . .

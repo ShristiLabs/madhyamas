@@ -84,7 +84,7 @@ pub async fn connect_through_upstream(
     target_host: &str,
     target_port: u16,
 ) -> crate::Result<TcpStream> {
-    let proxy_addr = format!("{}:{}", upstream.host, upstream.port);
+    let proxy_addr = crate::proxy::engine::format_host_port(&upstream.host, upstream.port);
 
     debug!(
         "Connecting to upstream proxy {} ({}) for target {}:{}",
@@ -147,6 +147,7 @@ async fn http_connect_handshake(
     // headers (\r\n\r\n) or hit the buffer cap.
     let mut buf = vec![0u8; HTTP_CONNECT_RESPONSE_MAX];
     let mut total = 0;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(30);
     loop {
         if total >= buf.len() {
             return Err(Error::Proxy(format!(
@@ -154,12 +155,17 @@ async fn http_connect_handshake(
                 buf.len()
             )));
         }
-        let n = stream.read(&mut buf[total..]).await.map_err(|e| {
-            Error::Proxy(format!(
-                "Failed to read CONNECT response from upstream proxy: {}",
-                e
-            ))
-        })?;
+        let n = tokio::time::timeout_at(deadline, stream.read(&mut buf[total..]))
+            .await
+            .map_err(|_| {
+                Error::Proxy("Timed out reading CONNECT response from upstream proxy".into())
+            })?
+            .map_err(|e| {
+                Error::Proxy(format!(
+                    "Failed to read CONNECT response from upstream proxy: {}",
+                    e
+                ))
+            })?;
         if n == 0 {
             return Err(Error::Proxy(
                 "Upstream proxy closed connection during CONNECT response".into(),
@@ -209,10 +215,15 @@ pub fn build_http_connect_request(
     target_host: &str,
     target_port: u16,
 ) -> Vec<u8> {
+    // Strip control chars and whitespace to prevent CRLF header injection,
+    // and bracket bare IPv6 literals.
+    let safe_host: String = target_host
+        .chars()
+        .filter(|c| !c.is_control() && !c.is_whitespace())
+        .collect();
+    let authority = crate::proxy::engine::format_host_port(&safe_host, target_port);
     let mut request = format!(
-        "CONNECT {host}:{port} HTTP/1.1\r\nHost: {host}:{port}\r\nProxy-Connection: Keep-Alive\r\n",
-        host = target_host,
-        port = target_port
+        "CONNECT {authority} HTTP/1.1\r\nHost: {authority}\r\nProxy-Connection: Keep-Alive\r\n"
     );
 
     if upstream.auth_enabled() {
@@ -316,31 +327,73 @@ pub fn build_socks5_greeting() -> Vec<u8> {
 /// Wire format:
 /// `VER(1,=0x01) | ULEN(1) | UNAME(ULEN) | PLEN(1) | PASSWD(PLEN)`.
 pub fn build_socks5_auth_request(username: &str, password: &str) -> Vec<u8> {
-    let mut out = Vec::with_capacity(3 + username.len() + 1 + password.len());
+    let u = &username.as_bytes()[..username.len().min(u8::MAX as usize)];
+    let p = &password.as_bytes()[..password.len().min(u8::MAX as usize)];
+    let mut out = Vec::with_capacity(3 + u.len() + 1 + p.len());
     out.push(USER_PASS_VERSION);
-    out.push(username.len() as u8);
-    out.extend_from_slice(username.as_bytes());
-    out.push(password.len() as u8);
-    out.extend_from_slice(password.as_bytes());
+    out.push(u.len() as u8);
+    out.extend_from_slice(u);
+    out.push(p.len() as u8);
+    out.extend_from_slice(p);
     out
+}
+
+/// Checked variant of [`build_socks5_auth_request`] that rejects credentials
+/// exceeding the RFC 1929 255-byte field limit instead of truncating.
+fn try_build_socks5_auth_request(username: &str, password: &str) -> crate::Result<Vec<u8>> {
+    if username.len() > u8::MAX as usize {
+        return Err(Error::Config(
+            "SOCKS5 username exceeds 255-byte RFC 1929 limit".into(),
+        ));
+    }
+    if password.len() > u8::MAX as usize {
+        return Err(Error::Config(
+            "SOCKS5 password exceeds 255-byte RFC 1929 limit".into(),
+        ));
+    }
+    Ok(build_socks5_auth_request(username, password))
 }
 
 /// Build the SOCKS5 CONNECT request for a target `host:port`.
 ///
-/// Uses the domain address type (`ATYP_DOMAIN`) so the upstream SOCKS
-/// proxy performs DNS resolution — this matches how most SOCKS clients
-/// (curl `--socks5-hostname`, Firefox) behave and avoids leaking the
-/// target's IP through a DNS lookup on the proxy host.
+/// Uses `ATYP_IPV4` / `ATYP_IPV6` for IP literals and `ATYP_DOMAIN` for
+/// hostnames so the upstream SOCKS proxy performs DNS resolution cleanly.
 pub fn build_socks5_connect_request(host: &str, port: u16) -> Vec<u8> {
-    let mut out = Vec::with_capacity(4 + 1 + host.len() + 2);
+    let clean = crate::proxy::engine::strip_ipv6_brackets(host);
+    let mut out = Vec::with_capacity(4 + 16 + 2);
     out.push(SOCKS_VERSION);
     out.push(0x01); // CMD_CONNECT
     out.push(0x00); // reserved
-    out.push(ATYP_DOMAIN);
-    out.push(host.len() as u8);
-    out.extend_from_slice(host.as_bytes());
+    match clean.parse::<std::net::IpAddr>() {
+        Ok(std::net::IpAddr::V4(v4)) => {
+            out.push(ATYP_IPV4);
+            out.extend_from_slice(&v4.octets());
+        }
+        Ok(std::net::IpAddr::V6(v6)) => {
+            out.push(ATYP_IPV6);
+            out.extend_from_slice(&v6.octets());
+        }
+        Err(_) => {
+            let bytes = &clean.as_bytes()[..clean.len().min(u8::MAX as usize)];
+            out.push(ATYP_DOMAIN);
+            out.push(bytes.len() as u8);
+            out.extend_from_slice(bytes);
+        }
+    }
     out.extend_from_slice(&port.to_be_bytes());
     out
+}
+
+/// Checked variant of [`build_socks5_connect_request`] that rejects hostnames
+/// exceeding the SOCKS5 255-byte domain limit.
+fn try_build_socks5_connect_request(host: &str, port: u16) -> crate::Result<Vec<u8>> {
+    let clean = crate::proxy::engine::strip_ipv6_brackets(host);
+    if clean.parse::<std::net::IpAddr>().is_err() && clean.len() > u8::MAX as usize {
+        return Err(Error::Proxy(
+            "SOCKS5 target hostname exceeds 255-byte RFC 1928 limit".into(),
+        ));
+    }
+    Ok(build_socks5_connect_request(clean, port))
 }
 
 /// Parse the SOCKS5 method-selection reply from the server.
@@ -433,6 +486,8 @@ async fn socks5_connect_handshake(
     target_host: &str,
     target_port: u16,
 ) -> crate::Result<TcpStream> {
+    const SOCKS5_HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(30);
+
     // 1. Greeting
     stream
         .write_all(&build_socks5_greeting())
@@ -440,9 +495,9 @@ async fn socks5_connect_handshake(
         .map_err(|e| Error::Proxy(format!("SOCKS5 greeting write failed: {}", e)))?;
 
     let mut buf = [0u8; 2];
-    stream
-        .read_exact(&mut buf)
+    tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, stream.read_exact(&mut buf))
         .await
+        .map_err(|_| Error::Proxy("SOCKS5 method reply timed out".into()))?
         .map_err(|e| Error::Proxy(format!("SOCKS5 method reply read failed: {}", e)))?;
     let method = parse_socks5_method_reply(&buf)?;
 
@@ -450,15 +505,16 @@ async fn socks5_connect_handshake(
     if method == METHOD_USER_PASS {
         let username = upstream.auth_username.as_deref().unwrap_or("");
         let password = upstream.auth_password.as_deref().unwrap_or("");
+        let auth_req = try_build_socks5_auth_request(username, password)?;
         stream
-            .write_all(&build_socks5_auth_request(username, password))
+            .write_all(&auth_req)
             .await
             .map_err(|e| Error::Proxy(format!("SOCKS5 auth write failed: {}", e)))?;
 
         let mut auth_buf = [0u8; 2];
-        stream
-            .read_exact(&mut auth_buf)
+        tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, stream.read_exact(&mut auth_buf))
             .await
+            .map_err(|_| Error::Proxy("SOCKS5 auth reply timed out".into()))?
             .map_err(|e| Error::Proxy(format!("SOCKS5 auth reply read failed: {}", e)))?;
         let success = parse_socks5_auth_reply(&auth_buf)?;
         if !success {
@@ -470,8 +526,9 @@ async fn socks5_connect_handshake(
     }
 
     // 3. CONNECT request
+    let connect_req = try_build_socks5_connect_request(target_host, target_port)?;
     stream
-        .write_all(&build_socks5_connect_request(target_host, target_port))
+        .write_all(&connect_req)
         .await
         .map_err(|e| Error::Proxy(format!("SOCKS5 CONNECT write failed: {}", e)))?;
 
@@ -479,9 +536,9 @@ async fn socks5_connect_handshake(
     // BND.ADDR address type), so we read the first 4 bytes to learn the
     // ATYP, then read the remaining address+port bytes.
     let mut header = [0u8; 4];
-    stream
-        .read_exact(&mut header)
+    tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, stream.read_exact(&mut header))
         .await
+        .map_err(|_| Error::Proxy("SOCKS5 connect reply timed out".into()))?
         .map_err(|e| Error::Proxy(format!("SOCKS5 connect reply read failed: {}", e)))?;
 
     // Determine how many more bytes to read based on ATYP.
@@ -491,9 +548,9 @@ async fn socks5_connect_handshake(
         ATYP_DOMAIN => {
             // Need 1 length byte + N domain bytes.
             let mut len_buf = [0u8; 1];
-            stream
-                .read_exact(&mut len_buf)
+            tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, stream.read_exact(&mut len_buf))
                 .await
+                .map_err(|_| Error::Proxy("SOCKS5 domain length read timed out".into()))?
                 .map_err(|e| Error::Proxy(format!("SOCKS5 domain length read failed: {}", e)))?;
             len_buf[0] as usize
         }
@@ -507,9 +564,9 @@ async fn socks5_connect_handshake(
 
     // Read the address bytes + 2-byte port.
     let mut rest = vec![0u8; addr_len + 2];
-    stream
-        .read_exact(&mut rest)
+    tokio::time::timeout(SOCKS5_HANDSHAKE_TIMEOUT, stream.read_exact(&mut rest))
         .await
+        .map_err(|_| Error::Proxy("SOCKS5 connect reply body timed out".into()))?
         .map_err(|e| Error::Proxy(format!("SOCKS5 connect reply body read failed: {}", e)))?;
 
     // Combine header + rest for parsing.

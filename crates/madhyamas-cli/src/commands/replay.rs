@@ -325,15 +325,19 @@ impl ReplayCommands {
             }
             ReplayCommands::Export(args) => {
                 let client = ApiClient::new(api_url, auth.clone());
-                let result = client
-                    .get(&format!(
-                        "traffic/{}/export?format={}",
-                        args.id, args.format
-                    ))
-                    .await?;
-                if let Some(export) = result.get("export").and_then(|v| v.as_str()) {
-                    println!("{}", export);
+                if args.format.eq_ignore_ascii_case("curl") {
+                    let result = client.get(&format!("export/curl/{}", args.id)).await?;
+                    if let Some(cmd) = result
+                        .get("curl")
+                        .or_else(|| result.get("export"))
+                        .and_then(|v| v.as_str())
+                    {
+                        println!("{}", cmd);
+                    } else {
+                        println!("{}", serde_json::to_string_pretty(&result)?);
+                    }
                 } else {
+                    let result = client.get(&format!("traffic/{}", args.id)).await?;
                     println!("{}", serde_json::to_string_pretty(&result)?);
                 }
             }

@@ -74,8 +74,12 @@ pub struct RequestData {
     pub host: String,
     /// Path (including query string)
     pub path: String,
-    /// Request headers
+    /// Request headers (deduplicated view for backward-compatible JSON APIs)
     pub headers: HashMap<String, String>,
+    /// Lossless ordered header list populated only when duplicate header names
+    /// exist (e.g. multiple `Set-Cookie` or `Cookie` headers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_headers: Vec<(String, String)>,
     /// Request body (as string for JSON serialization)
     #[serde(
         serialize_with = "serialize_body",
@@ -95,7 +99,13 @@ pub struct RequestData {
 impl RequestData {
     /// Total size of the request in bytes, computed from headers + body.
     pub fn size(&self) -> usize {
-        headers_size(&self.headers) + self.body.as_ref().map(|b| b.len()).unwrap_or(0)
+        headers_size(&self.headers, &self.raw_headers)
+            + self.body.as_ref().map(|b| b.len()).unwrap_or(0)
+    }
+
+    /// Return ordered header pairs preserving duplicates when present.
+    pub fn header_pairs(&self) -> Vec<(String, String)> {
+        header_pairs(&self.headers, &self.raw_headers)
     }
 
     /// Return the HTTP version label, defaulting to `"HTTP/1.1"` when unset.
@@ -112,6 +122,7 @@ impl Default for RequestData {
             host: String::new(),
             path: String::new(),
             headers: HashMap::new(),
+            raw_headers: Vec::new(),
             body: None,
             content_type: None,
             http_version: None,
@@ -181,8 +192,12 @@ pub struct ResponseData {
     pub status_code: u16,
     /// Status message
     pub status_message: Option<String>,
-    /// Response headers
+    /// Response headers (deduplicated view for backward-compatible JSON APIs)
     pub headers: HashMap<String, String>,
+    /// Lossless ordered header list populated only when duplicate header names
+    /// exist (e.g. multiple `Set-Cookie`, `Vary`, or `Link` headers).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub raw_headers: Vec<(String, String)>,
     /// Response body (as string for JSON serialization)
     #[serde(
         serialize_with = "serialize_body",
@@ -206,7 +221,13 @@ pub struct ResponseData {
 impl ResponseData {
     /// Total size of the response in bytes, computed from headers + body.
     pub fn size(&self) -> usize {
-        headers_size(&self.headers) + self.body.as_ref().map(|b| b.len()).unwrap_or(0)
+        headers_size(&self.headers, &self.raw_headers)
+            + self.body.as_ref().map(|b| b.len()).unwrap_or(0)
+    }
+
+    /// Return ordered header pairs preserving duplicates when present.
+    pub fn header_pairs(&self) -> Vec<(String, String)> {
+        header_pairs(&self.headers, &self.raw_headers)
     }
 
     /// Return the HTTP version label, defaulting to `"HTTP/1.1"` when unset.
@@ -215,10 +236,125 @@ impl ResponseData {
     }
 }
 
-/// Compute the on-wire size of a header map in bytes.
+/// Build the deduplicated `HashMap` view alongside a lossless ordered list.
+///
+/// `raw_headers` is only populated when at least one header name appears more
+/// than once (case-insensitive), keeping JSON payloads compact for the common
+/// case while preserving duplicate headers like multiple `Set-Cookie` lines.
+pub fn build_headers_and_raw(
+    pairs: Vec<(String, String)>,
+) -> (HashMap<String, String>, Vec<(String, String)>) {
+    let mut map: HashMap<String, String> = HashMap::with_capacity(pairs.len());
+    let mut seen_lower: HashMap<String, String> = HashMap::with_capacity(pairs.len());
+    let mut has_duplicates = false;
+
+    for (key, value) in &pairs {
+        let lower = key.to_ascii_lowercase();
+        if let Some(existing_key) = seen_lower.get(&lower) {
+            has_duplicates = true;
+            if lower == "set-cookie" {
+                // RFC 9110 §5.3: Set-Cookie must not be comma-joined; keep last
+                // value in the flat map while `raw_headers` preserves all.
+                map.insert(existing_key.clone(), value.clone());
+            } else if let Some(existing_val) = map.get_mut(existing_key) {
+                existing_val.push_str(", ");
+                existing_val.push_str(value);
+            }
+        } else {
+            seen_lower.insert(lower, key.clone());
+            map.insert(key.clone(), value.clone());
+        }
+    }
+
+    let raw = if has_duplicates { pairs } else { Vec::new() };
+    (map, raw)
+}
+
+/// Return ordered header pairs, preferring `raw_headers` when populated.
+pub fn header_pairs(
+    headers: &HashMap<String, String>,
+    raw_headers: &[(String, String)],
+) -> Vec<(String, String)> {
+    if !raw_headers.is_empty() {
+        raw_headers.to_vec()
+    } else {
+        headers
+            .iter()
+            .map(|(k, v)| (k.clone(), v.clone()))
+            .collect()
+    }
+}
+
+/// Sync `raw_headers` after an extension/script replaces `headers` with a
+/// `HashMap<String, String>`. Unchanged keys retain their duplicate entries;
+/// removed keys are dropped; modified or newly added keys reflect `new_map`.
+pub fn sync_raw_headers_from_map(
+    prev_map: &HashMap<String, String>,
+    raw_headers: &mut Vec<(String, String)>,
+    new_map: &HashMap<String, String>,
+) {
+    if raw_headers.is_empty() {
+        return;
+    }
+    raw_headers.retain(|(k, _)| new_map.contains_key(k));
+    for (k, new_v) in new_map {
+        match prev_map.get(k) {
+            Some(old_v) if old_v == new_v => {}
+            _ => {
+                raw_headers.retain(|(rk, _)| !rk.eq_ignore_ascii_case(k));
+                raw_headers.push((k.clone(), new_v.clone()));
+            }
+        }
+    }
+    // If no duplicates remain, collapse back to empty so JSON stays compact.
+    let mut seen = std::collections::HashSet::new();
+    let has_dups = raw_headers
+        .iter()
+        .any(|(k, _)| !seen.insert(k.to_ascii_lowercase()));
+    if !has_dups {
+        raw_headers.clear();
+    }
+}
+
+/// Serialize headers for database storage without requiring a schema migration:
+/// stores a JSON array of `[key, value]` pairs when duplicates exist, else the
+/// legacy `{key: value}` JSON object.
+pub fn serialize_headers_for_storage(
+    headers: &HashMap<String, String>,
+    raw_headers: &[(String, String)],
+) -> String {
+    if !raw_headers.is_empty() {
+        serde_json::to_string(raw_headers).unwrap_or_default()
+    } else {
+        serde_json::to_string(headers).unwrap_or_default()
+    }
+}
+
+/// Deserialize headers from database storage, accepting either the legacy
+/// `{key: value}` JSON object or a JSON array of `[key, value]` pairs.
+pub fn deserialize_headers_from_storage(
+    raw: &str,
+) -> (HashMap<String, String>, Vec<(String, String)>) {
+    if raw.trim_start().starts_with('[') {
+        if let Ok(pairs) = serde_json::from_str::<Vec<(String, String)>>(raw) {
+            return build_headers_and_raw(pairs);
+        }
+    }
+    let map: HashMap<String, String> = serde_json::from_str(raw).unwrap_or_default();
+    (map, Vec::new())
+}
+
+/// Compute the on-wire size of a header collection in bytes.
 /// Each header contributes `key: value\r\n` = key.len() + 2 + value.len() + 2.
-fn headers_size(headers: &HashMap<String, String>) -> usize {
-    headers.iter().map(|(k, v)| k.len() + 2 + v.len() + 2).sum()
+fn headers_size(headers: &HashMap<String, String>, raw_headers: &[(String, String)]) -> usize {
+    if !raw_headers.is_empty() {
+        raw_headers
+            .iter()
+            .map(|(k, v)| k.len() + 2 + v.len() + 2)
+            .sum()
+    } else {
+        headers.iter().map(|(k, v)| k.len() + 2 + v.len() + 2).sum()
+    }
 }
 
 // Custom body serializer: converts Vec<u8> to String (UTF-8 or base64 for binary)
@@ -726,6 +862,7 @@ mod tests {
                 host: "example.com".to_string(),
                 path: "/api/test".to_string(),
                 headers: headers.clone(),
+                raw_headers: Vec::new(),
                 body: Some(b"{\"key\":\"value\"}".to_vec()),
                 content_type: Some("application/json".to_string()),
                 http_version: None,
@@ -750,6 +887,7 @@ mod tests {
                 host: "example.com".to_string(),
                 path: "/test".to_string(),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 http_version: None,
@@ -790,6 +928,7 @@ mod tests {
                 status_code: 200,
                 status_message: Some("OK".to_string()),
                 headers: headers.clone(),
+                raw_headers: Vec::new(),
                 body: Some(b"{\"success\":true}".to_vec()),
                 content_type: Some("application/json".to_string()),
                 duration_ms: 150,
@@ -808,6 +947,7 @@ mod tests {
                 status_code: 404,
                 status_message: Some("Not Found".to_string()),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 duration_ms: 50,
@@ -832,6 +972,7 @@ mod tests {
                 host: "example.com".to_string(),
                 path: "/".to_string(),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 http_version: None,
@@ -847,6 +988,7 @@ mod tests {
                 host: "example.com".to_string(),
                 path: "/".to_string(),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 http_version: Some("HTTP/2".to_string()),
@@ -860,6 +1002,7 @@ mod tests {
                 status_code: 200,
                 status_message: None,
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 duration_ms: 0,
@@ -875,6 +1018,7 @@ mod tests {
                 status_code: 200,
                 status_message: None,
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 duration_ms: 0,
@@ -892,6 +1036,7 @@ mod tests {
                 host: "api.example.com".to_string(),
                 path: "/graphql".to_string(),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: Some("application/grpc".to_string()),
                 http_version: Some("HTTP/2".to_string()),
@@ -1011,6 +1156,7 @@ mod tests {
                 host: "example.com".to_string(),
                 path: "/api/data".to_string(),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: Some(b"request body".to_vec()),
                 content_type: None,
                 http_version: None,
@@ -1022,6 +1168,7 @@ mod tests {
                 status_code: 200,
                 status_message: Some("OK".to_string()),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: Some(b"response body".to_vec()),
                 content_type: Some("application/json".to_string()),
                 duration_ms: 100,
@@ -1064,6 +1211,7 @@ mod tests {
                 host: "example.com".to_string(),
                 path: "/".to_string(),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 http_version: None,
@@ -1081,6 +1229,7 @@ mod tests {
                 host: "secure.example.com".to_string(),
                 path: "/api".to_string(),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 http_version: None,
@@ -1094,6 +1243,7 @@ mod tests {
                 host: "insecure.example.com".to_string(),
                 path: "/api".to_string(),
                 headers: HashMap::new(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 http_version: None,

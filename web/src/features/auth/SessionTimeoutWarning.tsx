@@ -20,7 +20,7 @@ import {
 import { Button } from "@/components/ui/button"
 import { useAuth } from "./AuthContext"
 import { refreshApi } from "./api"
-import { getRefreshToken } from "@/lib/api/client"
+import { getRefreshToken, setAuthTokens } from "@/lib/api/client"
 
 const IDLE_TIMEOUT_MS = 30 * 60 * 1000
 const WARNING_BEFORE_MS = 5 * 60 * 1000
@@ -43,12 +43,12 @@ export function SessionTimeoutWarning() {
   useEffect(() => {
     if (!isAuthenticated) return
 
-    const events = ["mousedown", "keydown", "touchstart", "scroll", "mousemove"]
+    // Track explicit user interaction without auto-dismissing the expiration
+    // warning on accidental mouse movement while reaching for "Stay signed in".
+    const events = ["mousedown", "keydown", "touchstart", "scroll"]
     const handler = () => {
-      lastActivityRef.current = Date.now()
-      if (showWarning) {
-        setShowWarning(false)
-        warningShownRef.current = false
+      if (!warningShownRef.current) {
+        lastActivityRef.current = Date.now()
       }
     }
     events.forEach((e) => window.addEventListener(e, handler, { passive: true }))
@@ -67,13 +67,14 @@ export function SessionTimeoutWarning() {
       events.forEach((e) => window.removeEventListener(e, handler))
       clearInterval(interval)
     }
-  }, [isAuthenticated, logout, showWarning])
+  }, [isAuthenticated, logout])
 
   const handleStaySignedIn = useCallback(async () => {
     const refreshToken = getRefreshToken()
     if (refreshToken) {
       try {
-        await refreshApi(refreshToken)
+        const refreshed = await refreshApi(refreshToken)
+        setAuthTokens(refreshed.token, refreshed.refresh_token)
       } catch {
         void logout()
         return

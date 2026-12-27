@@ -30,7 +30,12 @@ const SCHEMA_MOCK_RULES: &str = "CREATE TABLE IF NOT EXISTS mock_rules (
     created_at BIGINT NOT NULL,
     updated_at BIGINT NOT NULL,
     hit_count BIGINT NOT NULL DEFAULT 0,
-    device_id TEXT
+    device_id TEXT,
+    expiration TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    version_history TEXT NOT NULL DEFAULT '[]',
+    response_schema TEXT,
+    response_script TEXT
 )";
 
 /// Schema for the `rewrite_rules` table.
@@ -114,6 +119,11 @@ struct MockRuleRow {
     updated_at: i64,
     hit_count: i64,
     device_id: Option<String>,
+    expiration: Option<String>,
+    version: i32,
+    version_history: String,
+    response_schema: Option<String>,
+    response_script: Option<String>,
 }
 
 /// Row shape for `rewrite_rules`.
@@ -221,6 +231,11 @@ const MOCK_RULES_ADDED_COLUMNS: &[(&str, &str)] = &[
     ("tags", "TEXT NOT NULL DEFAULT '[]'"),
     ("collection_id", "TEXT NOT NULL DEFAULT ''"),
     ("device_id", "TEXT"),
+    ("expiration", "TEXT"),
+    ("version", "INTEGER NOT NULL DEFAULT 1"),
+    ("version_history", "TEXT NOT NULL DEFAULT '[]'"),
+    ("response_schema", "TEXT"),
+    ("response_script", "TEXT"),
 ];
 
 /// Intercept tables that gained the nullable `device_id` scope column
@@ -273,17 +288,28 @@ impl InterceptStoreBackend for PostgresInterceptStore {
         let tags = serde_json::to_string(&rule.tags)?;
         let collection_id = rule.collection_id.as_deref().unwrap_or("");
 
+        let expiration = rule
+            .expiration
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let version_history = serde_json::to_string(&rule.version_history)?;
+
         sqlx::query(
             "INSERT INTO mock_rules \
-             (id, name, description, tags, collection_id, condition, response_config, enabled, priority, created_at, updated_at, hit_count, device_id) \
-             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13) \
+             (id, name, description, tags, collection_id, condition, response_config, enabled, priority, created_at, updated_at, hit_count, device_id, expiration, version, version_history, response_schema, response_script) \
+             VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12, $13, $14, $15, $16, $17, $18) \
              ON CONFLICT (id) DO UPDATE SET \
                 name = EXCLUDED.name, description = EXCLUDED.description, \
                 tags = EXCLUDED.tags, collection_id = EXCLUDED.collection_id, \
                 condition = EXCLUDED.condition, response_config = EXCLUDED.response_config, \
                 enabled = EXCLUDED.enabled, priority = EXCLUDED.priority, \
                 created_at = EXCLUDED.created_at, updated_at = EXCLUDED.updated_at, \
-                hit_count = EXCLUDED.hit_count, device_id = EXCLUDED.device_id",
+                hit_count = EXCLUDED.hit_count, device_id = EXCLUDED.device_id, \
+                expiration = EXCLUDED.expiration, version = EXCLUDED.version, \
+                version_history = EXCLUDED.version_history, \
+                response_schema = EXCLUDED.response_schema, \
+                response_script = EXCLUDED.response_script",
         )
         .bind(&rule.id)
         .bind(&rule.name)
@@ -298,6 +324,11 @@ impl InterceptStoreBackend for PostgresInterceptStore {
         .bind(rule.updated_at.timestamp())
         .bind(rule.hit_count as i64)
         .bind(&rule.device_id)
+        .bind(&expiration)
+        .bind(rule.version as i32)
+        .bind(&version_history)
+        .bind(&rule.response_schema)
+        .bind(&rule.response_script)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -306,7 +337,8 @@ impl InterceptStoreBackend for PostgresInterceptStore {
     async fn load_mock_rules(&self) -> Result<Vec<MockRule>> {
         let rows: Vec<MockRuleRow> = sqlx::query_as::<_, MockRuleRow>(
             "SELECT id, name, description, tags, collection_id, condition, response_config, \
-             enabled, priority, created_at, updated_at, hit_count, device_id \
+             enabled, priority, created_at, updated_at, hit_count, device_id, \
+             expiration, version, version_history, response_schema, response_script \
              FROM mock_rules ORDER BY priority",
         )
         .fetch_all(&self.pool)
@@ -317,6 +349,11 @@ impl InterceptStoreBackend for PostgresInterceptStore {
             let condition = serde_json::from_str(&row.condition)?;
             let response_config = serde_json::from_str(&row.response_config)?;
             let tags: Vec<String> = serde_json::from_str(&row.tags).unwrap_or_default();
+            let expiration = row
+                .expiration
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let version_history = serde_json::from_str(&row.version_history).unwrap_or_default();
             rules.push(MockRule {
                 id: row.id,
                 name: row.name,
@@ -338,11 +375,11 @@ impl InterceptStoreBackend for PostgresInterceptStore {
                 created_at: parse_timestamp(row.created_at),
                 updated_at: parse_timestamp(row.updated_at),
                 hit_count: row.hit_count as u64,
-                expiration: None,
-                version: 1,
-                version_history: Vec::new(),
-                response_schema: None,
-                response_script: None,
+                expiration,
+                version: row.version.max(1) as u32,
+                version_history,
+                response_schema: row.response_schema,
+                response_script: row.response_script,
                 device_id: row.device_id,
             });
         }

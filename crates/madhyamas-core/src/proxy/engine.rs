@@ -774,6 +774,11 @@ impl ProxyEngine {
                     Some(principal)
                 }
                 Err(ProxyAuthError::Invalid(msg)) => {
+                    let body = serde_json::json!({
+                        "error": "proxy_auth_required",
+                        "message": msg,
+                    })
+                    .to_string();
                     let response = format!(
                         "HTTP/1.1 407 Proxy Authentication Required\r\n\
                          Proxy-Authenticate: Basic realm=\"madhyamas\"\r\n\
@@ -781,16 +786,20 @@ impl ProxyEngine {
                          Content-Length: {}\r\n\
                          Connection: close\r\n\
                          \r\n\
-                         {{\"error\":\"proxy_auth_required\",\"message\":\"{}\"}}",
-                        msg.len(),
-                        msg
+                         {}",
+                        body.len(),
+                        body
                     );
                     let _ = stream.write_all(response.as_bytes()).await;
                     None
                 }
                 Err(ProxyAuthError::Missing) => {
                     if self.proxy_auth_required() {
-                        let msg = "No proxy credentials provided";
+                        let body = serde_json::json!({
+                            "error": "proxy_auth_required",
+                            "message": "No proxy credentials provided",
+                        })
+                        .to_string();
                         let response = format!(
                             "HTTP/1.1 407 Proxy Authentication Required\r\n\
                              Proxy-Authenticate: Basic realm=\"madhyamas\"\r\n\
@@ -798,9 +807,9 @@ impl ProxyEngine {
                              Content-Length: {}\r\n\
                              Connection: close\r\n\
                              \r\n\
-                             {{\"error\":\"proxy_auth_required\",\"message\":\"{}\"}}",
-                            msg.len(),
-                            msg
+                             {}",
+                            body.len(),
+                            body
                         );
                         let _ = stream.write_all(response.as_bytes()).await;
                         return None;
@@ -822,83 +831,123 @@ impl ProxyEngine {
         mut client_socket: TcpStream,
         mut attribution: AttributionContext,
     ) -> crate::Result<()> {
-        // Peek first to determine request type without consuming
-        let mut peek_buf = [0u8; 1024];
-        let n = client_socket
-            .peek(&mut peek_buf)
-            .await
-            .map_err(|e| Error::Proxy(format!("Failed to peek connection: {}", e)))?;
+        const MAX_HEADER_BYTES: usize = 64 * 1024;
+        const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-        if n == 0 {
-            return Ok(());
+        // Peek first to determine request type and inspect the full header
+        // block without consuming any post-header bytes (e.g. a TLS ClientHello
+        // pipelined after CONNECT). Loop with a growing cap so large headers
+        // never truncate `Proxy-Authorization`.
+        let mut peek_cap = 8192usize;
+        let mut peek_buf = vec![0u8; peek_cap];
+        let (n, header_end) = loop {
+            let n =
+                match tokio::time::timeout(HEADER_READ_TIMEOUT, client_socket.peek(&mut peek_buf))
+                    .await
+                {
+                    Ok(Ok(n)) => n,
+                    Ok(Err(e)) => {
+                        return Err(Error::Proxy(format!("Failed to peek connection: {}", e)));
+                    }
+                    Err(_) => return Ok(()),
+                };
+
+            if n == 0 {
+                return Ok(());
+            }
+
+            if let Some(pos) = peek_buf[..n].windows(4).position(|w| w == b"\r\n\r\n") {
+                break (n, Some(pos + 4));
+            }
+            if n < peek_buf.len() {
+                // Socket buffer only has `n` bytes so far. For CONNECT, wait
+                // briefly via a larger retry only if headers are incomplete.
+                if n >= MAX_HEADER_BYTES {
+                    return Err(Error::Proxy("Request headers too large".into()));
+                }
+                break (n, None);
+            }
+            if peek_cap >= MAX_HEADER_BYTES {
+                return Err(Error::Proxy("Request headers too large".into()));
+            }
+            peek_cap = (peek_cap * 2).min(MAX_HEADER_BYTES);
+            peek_buf.resize(peek_cap, 0);
+        };
+
+        let request_str = if let Some(end) = header_end {
+            String::from_utf8_lossy(&peek_buf[..end]).into_owned()
+        } else {
+            String::from_utf8_lossy(&peek_buf[..n]).into_owned()
+        };
+
+        // If this is a CONNECT request whose headers did not fit in the first
+        // peek, read the exact header block (never consuming past `\r\n\r\n`)
+        // before running proxy auth so `Proxy-Authorization` is never missed.
+        if request_str.starts_with("CONNECT ") {
+            let connect_bytes = if let Some(end) = header_end {
+                let mut exact = vec![0u8; end];
+                tokio::time::timeout(HEADER_READ_TIMEOUT, client_socket.read_exact(&mut exact))
+                    .await
+                    .map_err(|_| Error::Proxy("Timed out reading CONNECT request".into()))?
+                    .map_err(|e| Error::Proxy(format!("Failed to read CONNECT request: {}", e)))?;
+                exact
+            } else {
+                read_http_head_exact(&mut client_socket, MAX_HEADER_BYTES, HEADER_READ_TIMEOUT)
+                    .await?
+            };
+            if connect_bytes.is_empty() {
+                return Ok(());
+            }
+            let connect_str = String::from_utf8_lossy(&connect_bytes);
+
+            let Some(principal) = self
+                .resolve_connection_principal(&connect_str, &mut client_socket)
+                .await
+            else {
+                return Ok(());
+            };
+            attribution.device_id = principal.device_id.clone();
+            attribution.device_name = principal.device_name.clone();
+
+            return self
+                .handle_https_tunnel(client_socket, &connect_str, attribution)
+                .await;
         }
 
-        let request_str = String::from_utf8_lossy(&peek_buf[..n]);
-
-        // Phase 9.6 / issue #104: proxy auth check. When a proxy auth
-        // validator is configured, extract credentials from the request
-        // headers and validate them before processing. Supplied-but-
-        // rejected credentials always receive a 407 response (so
-        // revoking a credential cuts off the client). Missing
-        // credentials receive a 407 only when strict mode is enabled
-        // (`require_proxy_auth` / `--proxy-auth`); otherwise the
-        // connection proceeds unauthenticated and its traffic is
-        // captured to the unattributed scope.
-        //
-        // Issue #103/#104: the resolved principal is retained for the
-        // connection's lifetime; a device principal populates the
-        // attribution context's `device_id` so every entry constructed
-        // for the connection is attributed to that device. Without a
-        // validator (the OSS default) the connection stays
-        // unauthenticated.
-        let principal = match self
-            .resolve_connection_principal(&request_str, &mut client_socket)
-            .await
-        {
-            Some(principal) => principal,
-            None => return Ok(()),
+        // Regular HTTP proxy: read until `\r\n\r\n` (keeping any initial body
+        // bytes that arrived in the same read) so auth sees all headers.
+        let req_bytes = if header_end.is_some() {
+            let mut buf = vec![0u8; 65536];
+            let n = tokio::time::timeout(HEADER_READ_TIMEOUT, client_socket.read(&mut buf))
+                .await
+                .map_err(|_| Error::Proxy("Timed out reading HTTP request".into()))?
+                .map_err(|e| Error::Proxy(format!("Failed to read HTTP request: {}", e)))?;
+            if n == 0 {
+                return Ok(());
+            }
+            buf.truncate(n);
+            buf
+        } else {
+            let bytes =
+                read_http_head(&mut client_socket, MAX_HEADER_BYTES, HEADER_READ_TIMEOUT).await?;
+            if bytes.is_empty() {
+                return Ok(());
+            }
+            bytes
         };
-        // Issue #104: device-authenticated connections carry the device
-        // identity on the attribution context for the connection's
-        // lifetime (user-key attribution lands with entry persistence,
-        // issue #105). The device record's name rides along (issue #105)
-        // so entry construction can name the device's capture session.
+
+        let head_str = String::from_utf8_lossy(&req_bytes);
+        let Some(principal) = self
+            .resolve_connection_principal(&head_str, &mut client_socket)
+            .await
+        else {
+            return Ok(());
+        };
         attribution.device_id = principal.device_id.clone();
         attribution.device_name = principal.device_name.clone();
 
-        if request_str.starts_with("CONNECT ") {
-            // For CONNECT, we must consume the full CONNECT request from the buffer
-            // before starting TLS handshake. Read until we find \r\n\r\n.
-            let mut buf = vec![0u8; 8192];
-            let n = client_socket
-                .read(&mut buf)
-                .await
-                .map_err(|e| Error::Proxy(format!("Failed to read CONNECT request: {}", e)))?;
-
-            if n == 0 {
-                return Ok(());
-            }
-
-            let connect_str = String::from_utf8_lossy(&buf[..n]);
-            // HTTPS tunneling
-            self.handle_https_tunnel(client_socket, &connect_str, attribution)
-                .await
-        } else {
-            // For HTTP, read the full request data
-            let mut buf = vec![0u8; 65536];
-            let n = client_socket
-                .read(&mut buf)
-                .await
-                .map_err(|e| Error::Proxy(format!("Failed to read HTTP request: {}", e)))?;
-
-            if n == 0 {
-                return Ok(());
-            }
-
-            // Regular HTTP proxy
-            self.handle_http_proxy(client_socket, &buf[..n], attribution)
-                .await
-        }
+        self.handle_http_proxy(client_socket, &req_bytes, attribution)
+            .await
     }
 
     /// Handle a connection accepted on the TLS-wrapped proxy listener
@@ -918,17 +967,15 @@ impl ProxyEngine {
         mut client_stream: tokio_rustls::server::TlsStream<TcpStream>,
         mut attribution: AttributionContext,
     ) -> crate::Result<()> {
-        let mut buf = vec![0u8; 65536];
-        let n = client_stream
-            .read(&mut buf)
-            .await
-            .map_err(|e| Error::Proxy(format!("Failed to read request: {}", e)))?;
+        const MAX_HEADER_BYTES: usize = 64 * 1024;
+        const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(30);
 
-        if n == 0 {
+        let buf = read_http_head(&mut client_stream, MAX_HEADER_BYTES, HEADER_READ_TIMEOUT).await?;
+        if buf.is_empty() {
             return Ok(());
         }
 
-        let request_str = String::from_utf8_lossy(&buf[..n]).to_string();
+        let request_str = String::from_utf8_lossy(&buf).to_string();
 
         // Same proxy-auth gate and attribution handling as the plain
         // listener (see [`Self::resolve_connection_principal`]).
@@ -945,7 +992,7 @@ impl ProxyEngine {
             self.handle_https_tunnel(client_stream, &request_str, attribution)
                 .await
         } else {
-            self.handle_http_proxy(client_stream, &buf[..n], attribution)
+            self.handle_http_proxy(client_stream, &buf, attribution)
                 .await
         }
     }
@@ -974,6 +1021,9 @@ impl ProxyEngine {
                     .await
                     .map_err(ProxyAuthError::Invalid);
             }
+            return Err(ProxyAuthError::Invalid(
+                "Malformed or unsupported Proxy-Authorization header".to_string(),
+            ));
         }
         // Try X-API-Key header.
         if let Some(key_val) = headers
@@ -1015,19 +1065,29 @@ impl ProxyEngine {
         }
 
         let target = parts[1];
-        let (host, port) = if target.contains(':') {
-            let parts: Vec<&str> = target.split(':').collect();
-            (parts[0], parts[1].parse::<u16>().unwrap_or(443))
-        } else {
-            (target, 443)
-        };
+        let (host, port) = parse_authority(target, 443);
+
+        // Guard against self-proxy infinite loops before generating certs,
+        // accepting the tunnel, or dialing upstream.
+        if self.is_self_proxy_target(host, port) {
+            warn!("Rejected self-proxy CONNECT target {}:{}", host, port);
+            let _ = client_socket
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 31\r\nConnection: close\r\n\r\nSelf-proxy target is forbidden\n",
+                )
+                .await;
+            return Err(Error::Proxy(format!(
+                "Refusing to proxy to own listener {}:{}",
+                host, port
+            )));
+        }
 
         // Parse CONNECT request headers (everything after the request line).
         // These headers (User-Agent, Proxy-Authorization, etc.) are captured
         // so they can be included in traffic entries for passthrough and SSL
         // error cases, giving the user maximum visibility into the connection
         // attempt even when the actual HTTP request is not visible.
-        let connect_headers = parse_connect_headers(request_str);
+        let connect_headers = redact_sensitive_headers(parse_connect_headers(request_str));
 
         info!("HTTPS CONNECT: {}:{}", host, port);
 
@@ -1098,10 +1158,11 @@ impl ProxyEngine {
                     &session_id,
                     RequestData {
                         method: crate::traffic::HttpMethod::Connect,
-                        url: format!("https://{}:{}/", host, port),
+                        url: format!("https://{}/", format_host_port(host, port)),
                         host: host.to_string(),
                         path: format!(":{}", port),
                         headers: connect_headers.clone(),
+                        raw_headers: Vec::new(),
                         body: None,
                         content_type: None,
                         http_version: Some("HTTP/1.1".to_string()),
@@ -1118,6 +1179,7 @@ impl ProxyEngine {
                             status_code: 502,
                             status_message: Some("Bad Gateway (TLS Handshake Failed)".to_string()),
                             headers: std::collections::HashMap::new(),
+                            raw_headers: Vec::new(),
                             body: Some(
                                 format!(
                                     "TLS handshake failed for {}:{}.\n\n\
@@ -1210,6 +1272,19 @@ impl ProxyEngine {
     where
         S: AsyncRead + AsyncWrite + Unpin,
     {
+        if self.is_self_proxy_target(host, port) {
+            warn!("Rejected self-proxy passthrough target {}:{}", host, port);
+            let _ = client_socket
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 31\r\nConnection: close\r\n\r\nSelf-proxy target is forbidden\n",
+                )
+                .await;
+            return Err(Error::Proxy(format!(
+                "Refusing to passthrough to own listener {}:{}",
+                host, port
+            )));
+        }
+
         // Send 200 Connection Established so the client starts TLS
         let response = "HTTP/1.1 200 Connection Established\r\n\r\n";
         client_socket.write_all(response.as_bytes()).await?;
@@ -1229,10 +1304,11 @@ impl ProxyEngine {
             &session_id,
             RequestData {
                 method: crate::traffic::HttpMethod::Connect,
-                url: format!("https://{}:{}/", host, port),
+                url: format!("https://{}/", format_host_port(host, port)),
                 host: host.to_string(),
                 path: format!(":{}", port),
                 headers: connect_headers.clone(),
+                raw_headers: Vec::new(),
                 body: None,
                 content_type: None,
                 http_version: Some("HTTP/1.1".to_string()),
@@ -1250,7 +1326,7 @@ impl ProxyEngine {
         // in the bypass list, we tunnel through the upstream proxy using
         // HTTP CONNECT or SOCKS5 (depending on the configured protocol).
         // Otherwise we connect directly to the target.
-        let upstream_addr = format!("{}:{}", host, port);
+        let upstream_addr = format_host_port(host, port);
         let config_snapshot = self.config.read().clone();
         let use_upstream_proxy = config_snapshot.upstream_proxy_active()
             && !config_snapshot.should_bypass_upstream(host);
@@ -1286,6 +1362,7 @@ impl ProxyEngine {
                                     "Bad Gateway (Upstream Proxy Connect Failed)".to_string(),
                                 ),
                                 headers: std::collections::HashMap::new(),
+                                raw_headers: Vec::new(),
                                 body: Some(
                                     format!(
                                     "SSL passthrough connection through upstream proxy failed.\n\n\
@@ -1337,6 +1414,7 @@ impl ProxyEngine {
                                     "Bad Gateway (Passthrough Connect Failed)".to_string(),
                                 ),
                                 headers: std::collections::HashMap::new(),
+                                raw_headers: Vec::new(),
                                 body: Some(
                                     format!(
                                         "SSL passthrough connection failed.\n\n\
@@ -1373,6 +1451,7 @@ impl ProxyEngine {
                                 status_code: 504,
                                 status_message: Some("Gateway Timeout (Passthrough)".to_string()),
                                 headers: std::collections::HashMap::new(),
+                                raw_headers: Vec::new(),
                                 body: Some(
                                     format!(
                                         "SSL passthrough connection timed out.\n\n\
@@ -1412,6 +1491,7 @@ impl ProxyEngine {
                     status_code: 200,
                     status_message: Some("Connection Established (SSL Passthrough)".to_string()),
                     headers: std::collections::HashMap::new(),
+                    raw_headers: Vec::new(),
                     body: Some(
                         format!(
                             "SSL Passthrough — connection tunneled directly to {}.\n\n\
@@ -1444,17 +1524,20 @@ impl ProxyEngine {
         let (mut client_rx, mut client_tx) = tokio::io::split(client_socket);
         let (mut upstream_rx, mut upstream_tx) = upstream_socket.split();
 
+        const PASSTHROUGH_IDLE_TIMEOUT: Duration = Duration::from_secs(300);
+
         let client_to_upstream = async {
             let mut buf = vec![0u8; 8192];
             loop {
-                match client_rx.read(&mut buf).await {
-                    Ok(0) => break, // EOF
-                    Ok(n) => {
+                match tokio::time::timeout(PASSTHROUGH_IDLE_TIMEOUT, client_rx.read(&mut buf)).await
+                {
+                    Ok(Ok(0)) => break, // EOF
+                    Ok(Ok(n)) => {
                         if upstream_tx.write_all(&buf[..n]).await.is_err() {
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Ok(Err(_)) | Err(_) => break,
                 }
             }
             let _ = upstream_tx.shutdown().await;
@@ -1463,25 +1546,24 @@ impl ProxyEngine {
         let upstream_to_client = async {
             let mut buf = vec![0u8; 8192];
             loop {
-                match upstream_rx.read(&mut buf).await {
-                    Ok(0) => break, // EOF
-                    Ok(n) => {
+                match tokio::time::timeout(PASSTHROUGH_IDLE_TIMEOUT, upstream_rx.read(&mut buf))
+                    .await
+                {
+                    Ok(Ok(0)) => break, // EOF
+                    Ok(Ok(n)) => {
                         if client_tx.write_all(&buf[..n]).await.is_err() {
                             break;
                         }
                     }
-                    Err(_) => break,
+                    Ok(Err(_)) | Err(_) => break,
                 }
             }
             let _ = client_tx.shutdown().await;
         };
 
-        // Run both directions concurrently until either side closes
-        tokio::try_join!(
-            tokio::time::timeout(Duration::from_secs(300), client_to_upstream),
-            tokio::time::timeout(Duration::from_secs(300), upstream_to_client),
-        )
-        .ok();
+        // Run both directions concurrently with per-read idle timeouts so
+        // active long-lived tunnels are not killed at 300s absolute time.
+        let _ = tokio::join!(client_to_upstream, upstream_to_client);
 
         debug!("Passthrough tunnel closed for {}:{}", host, port);
         Ok(())
@@ -1684,6 +1766,10 @@ impl ProxyEngine {
 
         info!("HTTP/2 connection established for {}:{}", host, port);
 
+        // Cap concurrent stream tasks per connection to prevent resource exhaustion.
+        const MAX_CONCURRENT_H2_STREAMS: usize = 128;
+        let stream_semaphore = Arc::new(tokio::sync::Semaphore::new(MAX_CONCURRENT_H2_STREAMS));
+
         // Accept streams until the client closes the connection. `Connection`
         // implements `futures::Stream` (via the `stream` feature on the h2
         // crate), so we drive it with `.next().await`.
@@ -1694,6 +1780,10 @@ impl ProxyEngine {
                     warn!("h2 stream accept error for {}:{}: {}", host, port, e);
                     continue;
                 }
+            };
+
+            let Ok(permit) = stream_semaphore.clone().acquire_owned().await else {
+                break;
             };
 
             // Snapshot all shared state by cloning the Arcs so the spawned
@@ -1723,6 +1813,7 @@ impl ProxyEngine {
             let host_owned = host.to_string();
 
             tokio::spawn(async move {
+                let _permit = permit;
                 // Build a fresh pipeline borrowing from the task-local Arcs.
                 let pipeline = Pipeline::new(
                     config,
@@ -1798,8 +1889,21 @@ impl ProxyEngine {
             .parse::<hyper::Uri>()
             .map_err(|e| Error::Proxy(format!("Invalid URL: {}", e)))?;
 
-        let host = parsed_url.host().unwrap_or("");
+        let host = strip_ipv6_brackets(parsed_url.host().unwrap_or(""));
         let port = parsed_url.port_u16().unwrap_or(80);
+
+        if self.is_self_proxy_target(host, port) {
+            warn!("Rejected self-proxy HTTP target {}:{}", host, port);
+            let _ = client_socket
+                .write_all(
+                    b"HTTP/1.1 403 Forbidden\r\nContent-Length: 31\r\nConnection: close\r\n\r\nSelf-proxy target is forbidden\n",
+                )
+                .await;
+            return Err(Error::Proxy(format!(
+                "Refusing to proxy to own listener {}:{}",
+                host, port
+            )));
+        }
 
         info!("HTTP {} {}", method, url);
 
@@ -1837,19 +1941,41 @@ impl ProxyEngine {
         Ok(())
     }
 
-    /// Create TLS client config for connecting to upstream servers
+    /// Create (and cache) TLS client config for connecting to upstream servers
+    /// using system native roots + webpki-roots (never skips verification).
     fn create_tls_client_config(&self) -> Arc<rustls::ClientConfig> {
-        let config = crate::tls::ring_client_builder()
-            .dangerous()
-            .with_custom_certificate_verifier(Arc::new(SkipServerVerification::new()))
-            .with_no_client_auth();
-
-        Arc::new(config)
+        static TLS_CLIENT_CONFIG: std::sync::OnceLock<Arc<rustls::ClientConfig>> =
+            std::sync::OnceLock::new();
+        TLS_CLIENT_CONFIG
+            .get_or_init(|| {
+                let mut root_store = rustls::RootCertStore::empty();
+                let native = rustls_native_certs::load_native_certs();
+                for cert in native.certs {
+                    let _ = root_store.add(cert);
+                }
+                root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+                let config = crate::tls::ring_client_builder()
+                    .with_root_certificates(root_store)
+                    .with_no_client_auth();
+                Arc::new(config)
+            })
+            .clone()
     }
 
     /// Subscribe to traffic updates
     pub fn subscribe(&self) -> broadcast::Receiver<TrafficEntry> {
         self.traffic_tx.subscribe()
+    }
+
+    /// Returns true if `(host, port)` points back to this proxy's own HTTP or
+    /// SOCKS5 listener, preventing infinite self-proxy loops.
+    fn is_self_proxy_target(&self, host: &str, port: u16) -> bool {
+        let cfg = self.config.read();
+        let is_own_port = port == cfg.proxy_port || (cfg.enable_socks && port == cfg.socks_port());
+        if !is_own_port {
+            return false;
+        }
+        is_local_or_self_host(host, &cfg.host, cfg.public_ip.as_deref())
     }
 
     /// Check if proxy is running
@@ -1873,74 +1999,91 @@ impl ProxyEngine {
             redact_url_query(&request_data.url)
         );
 
+        let clean_host = strip_ipv6_brackets(host);
+        if self.is_self_proxy_target(clean_host, port) {
+            return Err(Error::Proxy(format!(
+                "Refusing WebSocket upgrade to own listener {}:{}",
+                clean_host, port
+            )));
+        }
+
         // Connect to upstream WebSocket server. When upstream proxy chaining
         // is active and the target is not bypassed, tunnel through the proxy.
         let config_snapshot = self.config.read().clone();
         let use_upstream_proxy = config_snapshot.upstream_proxy_active()
-            && !config_snapshot.should_bypass_upstream(host);
+            && !config_snapshot.should_bypass_upstream(clean_host);
         let upstream_socket = if use_upstream_proxy {
             crate::proxy::upstream_proxy::connect_through_upstream(
                 &config_snapshot.upstream_proxy,
-                host,
+                clean_host,
                 port,
             )
             .await
             .map_err(|e| Error::Proxy(format!("Failed to connect via upstream proxy: {}", e)))?
         } else {
-            TcpStream::connect((host, port))
+            let upstream_addr = format_host_port(clean_host, port);
+            tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(&upstream_addr))
                 .await
+                .map_err(|_| Error::Proxy(format!("Timed out connecting to {}", upstream_addr)))?
                 .map_err(|e| Error::Proxy(format!("Failed to connect to upstream: {}", e)))?
         };
 
         // Create TLS connector for upstream
         let tls_config = self.create_tls_client_config();
         let connector = tokio_rustls::TlsConnector::from(tls_config);
-        let server_name = rustls::pki_types::ServerName::try_from(host.to_string())
+        let server_name = rustls::pki_types::ServerName::try_from(clean_host.to_string())
             .map_err(|e| Error::Tls(format!("Invalid server name: {}", e)))?;
 
-        let mut upstream_stream = connector
-            .connect(server_name, upstream_socket)
-            .await
-            .map_err(|e| Error::Tls(format!("TLS connection to upstream failed: {}", e)))?;
+        let mut upstream_stream = tokio::time::timeout(
+            Duration::from_secs(30),
+            connector.connect(server_name, upstream_socket),
+        )
+        .await
+        .map_err(|_| Error::Tls("TLS handshake to upstream timed out".into()))?
+        .map_err(|e| Error::Tls(format!("TLS connection to upstream failed: {}", e)))?;
 
         // Forward the WebSocket upgrade request to upstream
         let upgrade_request = self.build_websocket_upgrade_request(request_data);
         upstream_stream.write_all(&upgrade_request).await?;
 
-        // Read the upgrade response
-        let mut response_buf = vec![0u8; 4096];
-        let n = upstream_stream
-            .read(&mut response_buf)
-            .await
-            .map_err(|e| Error::Proxy(format!("Failed to read upstream response: {}", e)))?;
+        // Read the complete upgrade response headers (looping until `\r\n\r\n`).
+        let response_buf =
+            read_http_head(&mut upstream_stream, 16 * 1024, Duration::from_secs(30)).await?;
+        if response_buf.is_empty() {
+            return Err(Error::Proxy(
+                "Upstream closed connection during WebSocket upgrade".into(),
+            ));
+        }
 
         // Parse response to verify 101 Switching Protocols
-        let response_str = String::from_utf8_lossy(&response_buf[..n]);
+        let response_str = String::from_utf8_lossy(&response_buf);
         if !response_str.starts_with("HTTP/1.1 101") {
             warn!(
                 "WebSocket upgrade failed: {}",
                 response_str.lines().next().unwrap_or("")
             );
-            client_stream.write_all(&response_buf[..n]).await?;
+            client_stream.write_all(&response_buf).await?;
             return Ok(());
         }
 
         // Forward the upgrade response to client
-        client_stream.write_all(&response_buf[..n]).await?;
+        client_stream.write_all(&response_buf).await?;
+        client_stream.flush().await?;
 
         // Create connection tracking
-        if let Some(ws_manager) = self.ws_manager.get() {
+        let ws_conn_id = self.ws_manager.get().map(|ws_manager| {
             let id = ws_manager.create_connection(
                 &request_data.url,
-                host,
+                clean_host,
                 &request_data.path,
                 request_data.headers.clone(),
             );
 
             // Parse response headers
-            let response_headers = self.parse_response_headers(&response_buf[..n]);
+            let response_headers = self.parse_response_headers(&response_buf);
             ws_manager.complete_connection(&id, response_headers, None);
-        }
+            id
+        });
 
         info!(
             "WebSocket connection established (TLS): {}",
@@ -1952,25 +2095,30 @@ impl ProxyEngine {
             metrics.websocket_opened();
         }
 
-        // Simple bidirectional copy
-        let (mut client_rd, mut client_wr) = tokio::io::split(client_stream.get_mut().0);
-        let (mut upstream_rd, mut upstream_wr) = tokio::io::split(upstream_stream.get_mut().0);
+        // Relay decrypted plaintext between the two TLS sessions (never unwrap
+        // `.get_mut().0`, which would relay raw ciphertext between unrelated
+        // TLS sessions).
+        let (mut client_rd, mut client_wr) = tokio::io::split(client_stream);
+        let (mut upstream_rd, mut upstream_wr) = tokio::io::split(&mut upstream_stream);
 
         let client_to_server = async {
             if let Err(e) = tokio::io::copy(&mut client_rd, &mut upstream_wr).await {
                 log_relay_io_error("client to server", &e);
             }
+            let _ = upstream_wr.shutdown().await;
         };
 
         let server_to_client = async {
             if let Err(e) = tokio::io::copy(&mut upstream_rd, &mut client_wr).await {
                 log_relay_io_error("server to client", &e);
             }
+            let _ = client_wr.shutdown().await;
         };
 
-        tokio::select! {
-            _ = client_to_server => {},
-            _ = server_to_client => {},
+        let _ = tokio::join!(client_to_server, server_to_client);
+
+        if let (Some(ws_manager), Some(id)) = (self.ws_manager.get(), ws_conn_id.as_deref()) {
+            ws_manager.close_connection(id);
         }
 
         // WebSocket connection has closed.
@@ -1997,22 +2145,32 @@ impl ProxyEngine {
             redact_url_query(&request_data.url)
         );
 
+        let clean_host = strip_ipv6_brackets(host);
+        if self.is_self_proxy_target(clean_host, port) {
+            return Err(Error::Proxy(format!(
+                "Refusing WebSocket upgrade to own listener {}:{}",
+                clean_host, port
+            )));
+        }
+
         // Connect to upstream WebSocket server. When upstream proxy chaining
         // is active and the target is not bypassed, tunnel through the proxy.
         let config_snapshot = self.config.read().clone();
         let use_upstream_proxy = config_snapshot.upstream_proxy_active()
-            && !config_snapshot.should_bypass_upstream(host);
+            && !config_snapshot.should_bypass_upstream(clean_host);
         let mut upstream_socket = if use_upstream_proxy {
             crate::proxy::upstream_proxy::connect_through_upstream(
                 &config_snapshot.upstream_proxy,
-                host,
+                clean_host,
                 port,
             )
             .await
             .map_err(|e| Error::Proxy(format!("Failed to connect via upstream proxy: {}", e)))?
         } else {
-            TcpStream::connect((host, port))
+            let upstream_addr = format_host_port(clean_host, port);
+            tokio::time::timeout(Duration::from_secs(30), TcpStream::connect(&upstream_addr))
                 .await
+                .map_err(|_| Error::Proxy(format!("Timed out connecting to {}", upstream_addr)))?
                 .map_err(|e| Error::Proxy(format!("Failed to connect to upstream: {}", e)))?
         };
 
@@ -2020,40 +2178,44 @@ impl ProxyEngine {
         let upgrade_request = self.build_websocket_upgrade_request(request_data);
         upstream_socket.write_all(&upgrade_request).await?;
 
-        // Read the upgrade response
-        let mut response_buf = vec![0u8; 4096];
-        let n = upstream_socket
-            .read(&mut response_buf)
-            .await
-            .map_err(|e| Error::Proxy(format!("Failed to read upstream response: {}", e)))?;
+        // Read the complete upgrade response headers (looping until `\r\n\r\n`).
+        let response_buf =
+            read_http_head(&mut upstream_socket, 16 * 1024, Duration::from_secs(30)).await?;
+        if response_buf.is_empty() {
+            return Err(Error::Proxy(
+                "Upstream closed connection during WebSocket upgrade".into(),
+            ));
+        }
 
         // Parse response to verify 101 Switching Protocols
-        let response_str = String::from_utf8_lossy(&response_buf[..n]);
+        let response_str = String::from_utf8_lossy(&response_buf);
         if !response_str.starts_with("HTTP/1.1 101") {
             warn!(
                 "WebSocket upgrade failed: {}",
                 response_str.lines().next().unwrap_or("")
             );
-            client_socket.write_all(&response_buf[..n]).await?;
+            client_socket.write_all(&response_buf).await?;
             return Ok(());
         }
 
         // Forward the upgrade response to client
-        client_socket.write_all(&response_buf[..n]).await?;
+        client_socket.write_all(&response_buf).await?;
+        client_socket.flush().await?;
 
         // Create connection tracking
-        if let Some(ws_manager) = self.ws_manager.get() {
+        let ws_conn_id = self.ws_manager.get().map(|ws_manager| {
             let id = ws_manager.create_connection(
                 &request_data.url,
-                host,
+                clean_host,
                 &request_data.path,
                 request_data.headers.clone(),
             );
 
             // Parse response headers
-            let response_headers = self.parse_response_headers(&response_buf[..n]);
+            let response_headers = self.parse_response_headers(&response_buf);
             ws_manager.complete_connection(&id, response_headers, None);
-        }
+            id
+        });
 
         info!(
             "WebSocket connection established (HTTP): {}",
@@ -2065,7 +2227,7 @@ impl ProxyEngine {
             metrics.websocket_opened();
         }
 
-        // Simple bidirectional copy
+        // Bidirectional copy preserving TCP half-close semantics.
         let (mut client_rd, mut client_wr) = tokio::io::split(client_socket);
         let (mut upstream_rd, mut upstream_wr) = tokio::io::split(&mut upstream_socket);
 
@@ -2073,17 +2235,20 @@ impl ProxyEngine {
             if let Err(e) = tokio::io::copy(&mut client_rd, &mut upstream_wr).await {
                 log_relay_io_error("client to server", &e);
             }
+            let _ = upstream_wr.shutdown().await;
         };
 
         let server_to_client = async {
             if let Err(e) = tokio::io::copy(&mut upstream_rd, &mut client_wr).await {
                 log_relay_io_error("server to client", &e);
             }
+            let _ = client_wr.shutdown().await;
         };
 
-        tokio::select! {
-            _ = client_to_server => {},
-            _ = server_to_client => {},
+        let _ = tokio::join!(client_to_server, server_to_client);
+
+        if let (Some(ws_manager), Some(id)) = (self.ws_manager.get(), ws_conn_id.as_deref()) {
+            ws_manager.close_connection(id);
         }
 
         // WebSocket connection has closed.
@@ -2098,7 +2263,7 @@ impl ProxyEngine {
     fn build_websocket_upgrade_request(&self, request_data: &RequestData) -> Vec<u8> {
         let mut request = format!("GET {} HTTP/1.1\r\n", request_data.path);
 
-        for (key, value) in &request_data.headers {
+        for (key, value) in &request_data.header_pairs() {
             request.push_str(&format!("{}: {}\r\n", key, value));
         }
 
@@ -2276,57 +2441,6 @@ impl ProxyEngine {
     }
 }
 
-/// Skip server certificate verification (for proxy use)
-#[derive(Debug)]
-struct SkipServerVerification {
-    supported_schemes: Vec<rustls::SignatureScheme>,
-}
-
-impl SkipServerVerification {
-    fn new() -> Self {
-        Self {
-            supported_schemes: rustls::crypto::ring::default_provider()
-                .signature_verification_algorithms
-                .supported_schemes(),
-        }
-    }
-}
-
-impl rustls::client::danger::ServerCertVerifier for SkipServerVerification {
-    fn verify_server_cert(
-        &self,
-        _end_entity: &rustls::pki_types::CertificateDer<'_>,
-        _intermediates: &[rustls::pki_types::CertificateDer<'_>],
-        _server_name: &rustls::pki_types::ServerName<'_>,
-        _ocsp_response: &[u8],
-        _now: rustls::pki_types::UnixTime,
-    ) -> std::result::Result<rustls::client::danger::ServerCertVerified, rustls::Error> {
-        Ok(rustls::client::danger::ServerCertVerified::assertion())
-    }
-
-    fn verify_tls12_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn verify_tls13_signature(
-        &self,
-        _message: &[u8],
-        _cert: &rustls::pki_types::CertificateDer<'_>,
-        _dss: &rustls::DigitallySignedStruct,
-    ) -> std::result::Result<rustls::client::danger::HandshakeSignatureValid, rustls::Error> {
-        Ok(rustls::client::danger::HandshakeSignatureValid::assertion())
-    }
-
-    fn supported_verify_schemes(&self) -> Vec<rustls::SignatureScheme> {
-        self.supported_schemes.clone()
-    }
-}
-
 /// Parse headers from a CONNECT request string.
 ///
 /// A CONNECT request looks like:
@@ -2354,6 +2468,22 @@ fn parse_connect_headers(request_str: &str) -> std::collections::HashMap<String,
             if !key.is_empty() {
                 headers.insert(key, value);
             }
+        }
+    }
+    headers
+}
+
+/// Redact credential/session headers before storing CONNECT headers in traffic entries.
+fn redact_sensitive_headers(
+    mut headers: std::collections::HashMap<String, String>,
+) -> std::collections::HashMap<String, String> {
+    for (key, value) in headers.iter_mut() {
+        let lower = key.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "proxy-authorization" | "authorization" | "x-api-key" | "cookie" | "set-cookie"
+        ) {
+            *value = "[REDACTED]".to_string();
         }
     }
     headers
@@ -2501,7 +2631,7 @@ async fn process_h2_stream(
 
     // Determine the target host: prefer the URI host, then the HTTP/2
     // `:authority` pseudo-header, then the CONNECT target host passed in.
-    let host = uri
+    let raw_host = uri
         .host()
         .map(|h| h.to_string())
         .or_else(|| {
@@ -2511,6 +2641,7 @@ async fn process_h2_stream(
                 .map(|s| s.to_string())
         })
         .unwrap_or_else(|| fallback_host.to_string());
+    let host = strip_ipv6_brackets(&raw_host).to_string();
 
     // Path (including query string). HTTP/2 always sends `:path`.
     let path = uri
@@ -2521,7 +2652,7 @@ async fn process_h2_stream(
     // Copy regular headers, skipping HTTP/2 pseudo-headers (names starting
     // with `:`). Pseudo-headers have no place in the stored `RequestData`
     // and would confuse the upstream reqwest client.
-    let mut headers = std::collections::HashMap::new();
+    let mut raw_pairs = Vec::new();
     let mut content_type = None;
     for (name, value) in &headers_map {
         let name_str = name.as_str();
@@ -2532,18 +2663,25 @@ async fn process_h2_stream(
         if name_str.eq_ignore_ascii_case("content-type") {
             content_type = Some(value_str.to_string());
         }
-        headers.insert(name_str.to_string(), value_str.to_string());
+        raw_pairs.push((name_str.to_string(), value_str.to_string()));
     }
+    let (headers, raw_headers) = crate::traffic::build_headers_and_raw(raw_pairs);
 
-    // Read the full request body from the h2 stream, releasing flow-control
-    // capacity as we consume data so the client's window stays open for
-    // large uploads (otherwise the stream deadlocks).
+    // Read the full request body from the h2 stream (bounded to prevent OOM),
+    // releasing flow-control capacity as we consume data so the client's
+    // window stays open for large uploads.
     let mut body_stream = request.into_body();
     let mut body = Vec::new();
     while let Some(chunk_result) = body_stream.data().await {
         match chunk_result {
             Ok(chunk) => {
                 let len = chunk.len();
+                if body.len().saturating_add(len) > MAX_HTTP_BODY_BYTES {
+                    return Err(Error::Proxy(format!(
+                        "HTTP/2 request body exceeds {} byte limit",
+                        MAX_HTTP_BODY_BYTES
+                    )));
+                }
                 body.extend_from_slice(&chunk);
                 let _ = body_stream.flow_control().release_capacity(len);
             }
@@ -2562,20 +2700,21 @@ async fn process_h2_stream(
         host,
         path,
         headers,
+        raw_headers,
         body: if body.is_empty() { None } else { Some(body) },
         content_type,
         http_version: Some("HTTP/2".to_string()),
     };
 
-    // Run the request through the shared pipeline. The pipeline writes the
-    // HTTP/1.1-serialized response into the H2ResponseWriter buffer; we then
-    // translate it back into h2 frames in `finalize`.
-    let mut writer = H2ResponseWriter::new();
+    // Run the request through the shared pipeline. For streaming chunked
+    // responses (SSE/NDJSON), `H2ResponseWriter` decodes and forwards HTTP/2
+    // DATA frames live instead of buffering until EOF.
+    let mut writer = H2ResponseWriter::new(respond);
     let _outcome = pipeline
         .process_request(&mut request_data, &mut writer)
         .await?;
 
-    writer.finalize(respond).await
+    writer.finalize().await
 }
 
 /// Redact sensitive query parameters (`token`, `access_token`, `api_key`, etc.)
@@ -2638,31 +2777,346 @@ fn log_relay_io_error(direction: &str, e: &std::io::Error) {
     }
 }
 
-/// An [`tokio::io::AsyncWrite`] adapter that buffers the HTTP/1.1 response
-/// bytes produced by the pipeline and later translates them into HTTP/2
-/// frames via [`H2ResponseWriter::finalize`].
-///
-/// The pipeline's existing response path serializes responses as HTTP/1.1
-/// (`build_response_bytes`) and writes them via `AsyncWrite`. By buffering
-/// those bytes here and re-parsing them, the entire HTTP/1.1 interception
-/// pipeline (mocks, breakpoints, rewrites, upstream forwarding) is reused
-/// for HTTP/2 streams without any duplication of that logic.
-struct H2ResponseWriter {
-    buffer: Vec<u8>,
+/// Maximum buffered HTTP/1.1 or HTTP/2 request/response body size (128 MiB).
+const MAX_HTTP_BODY_BYTES: usize = 128 * 1024 * 1024;
+
+/// Strip surrounding `[` / `]` brackets from an IPv6 literal host.
+pub(crate) fn strip_ipv6_brackets(host: &str) -> &str {
+    let trimmed = host.trim();
+    if let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) {
+        inner
+    } else {
+        trimmed
+    }
 }
 
-impl H2ResponseWriter {
-    fn new() -> Self {
-        Self { buffer: Vec::new() }
+/// Format a host and port safely for TCP dialing and URL authorities,
+/// bracketing bare IPv6 literals.
+pub(crate) fn format_host_port(host: &str, port: u16) -> String {
+    let clean = strip_ipv6_brackets(host);
+    if clean.contains(':') {
+        format!("[{}]:{}", clean, port)
+    } else {
+        format!("{}:{}", clean, port)
+    }
+}
+
+/// Parse an HTTP `CONNECT` / `Host` authority into `(unbracketed_host, port)`.
+/// Properly handles `[::1]:443`, `[::1]`, bare `::1`, `host:port`, and `host`.
+pub(crate) fn parse_authority(target: &str, default_port: u16) -> (&str, u16) {
+    let target = target.trim();
+    if let Some(rest) = target.strip_prefix('[') {
+        if let Some((ip, after)) = rest.split_once(']') {
+            let port = after
+                .strip_prefix(':')
+                .and_then(|p| p.parse::<u16>().ok())
+                .unwrap_or(default_port);
+            return (ip, port);
+        }
+        return (rest, default_port);
+    }
+    // Bare IPv6 literal (multiple colons, no brackets) has no port.
+    if target.matches(':').count() > 1 {
+        return (target, default_port);
+    }
+    if let Some((host, port_str)) = target.rsplit_once(':') {
+        if let Ok(port) = port_str.parse::<u16>() {
+            return (host, port);
+        }
+    }
+    (target, default_port)
+}
+
+/// Returns true if `host` resolves syntactically to the local machine or to
+/// this proxy's configured bind/public address.
+pub(crate) fn is_local_or_self_host(host: &str, bind_host: &str, public_ip: Option<&str>) -> bool {
+    let clean = strip_ipv6_brackets(host).to_ascii_lowercase();
+    if clean.is_empty() {
+        return false;
+    }
+    if clean == "localhost" || clean.ends_with(".localhost") {
+        return true;
+    }
+    if let Ok(ip) = clean.parse::<std::net::IpAddr>() {
+        let normalized = match ip {
+            std::net::IpAddr::V6(v6) => v6
+                .to_ipv4_mapped()
+                .map(std::net::IpAddr::V4)
+                .unwrap_or(std::net::IpAddr::V6(v6)),
+            v4 => v4,
+        };
+        if normalized.is_loopback() || normalized.is_unspecified() {
+            return true;
+        }
+    }
+    let bind_clean = strip_ipv6_brackets(bind_host).to_ascii_lowercase();
+    if !bind_clean.is_empty()
+        && bind_clean != "0.0.0.0"
+        && bind_clean != "::"
+        && clean == bind_clean
+    {
+        return true;
+    }
+    if let Some(pub_ip) = public_ip {
+        let pub_clean = strip_ipv6_brackets(pub_ip).to_ascii_lowercase();
+        if !pub_clean.is_empty() && clean == pub_clean {
+            return true;
+        }
+    }
+    false
+}
+
+/// Read HTTP headers until `\r\n\r\n`, keeping any trailing body bytes that
+/// arrived in the same read. Enforces both a byte cap and a timeout.
+async fn read_http_head<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    max_bytes: usize,
+    timeout: Duration,
+) -> crate::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut tmp = [0u8; 8192];
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let n = match tokio::time::timeout_at(deadline, stream.read(&mut tmp)).await {
+            Ok(Ok(0)) => return Ok(buf),
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                return Err(Error::Proxy(format!("Failed to read HTTP headers: {}", e)));
+            }
+            Err(_) => {
+                return Err(Error::Proxy("Timed out reading HTTP headers".into()));
+            }
+        };
+        buf.extend_from_slice(&tmp[..n]);
+        if buf.windows(4).any(|w| w == b"\r\n\r\n") {
+            return Ok(buf);
+        }
+        if buf.len() > max_bytes {
+            return Err(Error::Proxy(format!(
+                "HTTP headers exceeded {} byte limit",
+                max_bytes
+            )));
+        }
+    }
+}
+
+/// Read HTTP headers byte-aligned to `\r\n\r\n` without consuming any bytes
+/// past the header terminator (used when a CONNECT tunnel may carry a
+/// pipelined TLS ClientHello immediately after the headers).
+async fn read_http_head_exact<S: AsyncRead + Unpin>(
+    stream: &mut S,
+    max_bytes: usize,
+    timeout: Duration,
+) -> crate::Result<Vec<u8>> {
+    let mut buf = Vec::new();
+    let mut byte = [0u8; 1];
+    let deadline = tokio::time::Instant::now() + timeout;
+    loop {
+        let n = match tokio::time::timeout_at(deadline, stream.read(&mut byte)).await {
+            Ok(Ok(0)) => return Ok(buf),
+            Ok(Ok(n)) => n,
+            Ok(Err(e)) => {
+                return Err(Error::Proxy(format!("Failed to read HTTP headers: {}", e)));
+            }
+            Err(_) => {
+                return Err(Error::Proxy("Timed out reading HTTP headers".into()));
+            }
+        };
+        buf.extend_from_slice(&byte[..n]);
+        if buf.ends_with(b"\r\n\r\n") {
+            return Ok(buf);
+        }
+        if buf.len() > max_bytes {
+            return Err(Error::Proxy(format!(
+                "HTTP headers exceeded {} byte limit",
+                max_bytes
+            )));
+        }
+    }
+}
+
+/// An [`tokio::io::AsyncWrite`] adapter that translates HTTP/1.1 response bytes
+/// produced by the pipeline into HTTP/2 frames on `respond`.
+///
+/// For non-streaming responses it buffers up to [`MAX_HTTP_BODY_BYTES`] and
+/// sends them in [`Self::finalize`]. For `Transfer-Encoding: chunked`
+/// streaming responses (SSE, NDJSON), it sends response headers immediately on
+/// the first `\r\n\r\n`, incrementally decodes each HTTP/1.1 chunk, and
+/// forwards raw DATA frames live over the HTTP/2 stream.
+struct H2ResponseWriter<'a> {
+    respond: Option<&'a mut h2::server::SendResponse<Bytes>>,
+    buffer: Vec<u8>,
+    stream: Option<h2::SendStream<Bytes>>,
+    chunked_ended: bool,
+    chunk_state: ChunkStreamState,
+}
+
+enum ChunkStreamState {
+    SizeLine,
+    Data(usize),
+    TrailerCrLf,
+    Done,
+}
+
+impl<'a> H2ResponseWriter<'a> {
+    fn new(respond: &'a mut h2::server::SendResponse<Bytes>) -> Self {
+        Self {
+            respond: Some(respond),
+            buffer: Vec::new(),
+            stream: None,
+            chunked_ended: false,
+            chunk_state: ChunkStreamState::SizeLine,
+        }
     }
 
-    /// Translate the buffered HTTP/1.1 response into HTTP/2 frames and send
-    /// them to the client over the h2 stream.
-    async fn finalize(self, respond: &mut h2::server::SendResponse<Bytes>) -> crate::Result<()> {
+    #[cfg(test)]
+    fn new_buffered() -> Self {
+        Self {
+            respond: None,
+            buffer: Vec::new(),
+            stream: None,
+            chunked_ended: false,
+            chunk_state: ChunkStreamState::SizeLine,
+        }
+    }
+
+    fn build_h2_response(
+        status: u16,
+        headers: &[(String, String)],
+    ) -> std::io::Result<http::Response<()>> {
+        let mut builder = http::Response::builder().status(status);
+        for (name, value) in headers {
+            let lower = name.to_ascii_lowercase();
+            // Strip hop-by-hop and length headers — HTTP/2 frames carry their
+            // own length and forbid connection-specific headers
+            // (RFC 9113 §8.2.2).
+            if matches!(
+                lower.as_str(),
+                "content-length" | "transfer-encoding" | "connection" | "keep-alive" | "upgrade"
+            ) {
+                continue;
+            }
+            if let (Ok(n), Ok(v)) = (
+                http::HeaderName::from_bytes(name.as_bytes()),
+                http::HeaderValue::from_str(value),
+            ) {
+                builder = builder.header(n, v);
+            }
+        }
+        builder
+            .body(())
+            .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))
+    }
+
+    fn drain_chunked(&mut self) -> std::io::Result<()> {
+        let Some(ref mut stream) = self.stream else {
+            return Ok(());
+        };
+        loop {
+            match self.chunk_state {
+                ChunkStreamState::SizeLine => {
+                    let Some(rel_end) = self.buffer.windows(2).position(|w| w == b"\r\n") else {
+                        break;
+                    };
+                    let size_line = std::str::from_utf8(&self.buffer[..rel_end])
+                        .unwrap_or("")
+                        .split(';')
+                        .next()
+                        .unwrap_or("")
+                        .trim();
+                    let size = usize::from_str_radix(size_line, 16).map_err(|_| {
+                        std::io::Error::new(
+                            std::io::ErrorKind::InvalidData,
+                            "invalid HTTP/1.1 chunk size in streaming response",
+                        )
+                    })?;
+                    self.buffer.drain(..rel_end + 2);
+                    if size == 0 {
+                        self.chunk_state = ChunkStreamState::Done;
+                        self.chunked_ended = true;
+                        let _ = stream.send_data(Bytes::new(), true);
+                        self.buffer.clear();
+                        break;
+                    }
+                    self.chunk_state = ChunkStreamState::Data(size);
+                }
+                ChunkStreamState::Data(remaining) => {
+                    if self.buffer.is_empty() {
+                        break;
+                    }
+                    let take = remaining.min(self.buffer.len());
+                    let data = Bytes::copy_from_slice(&self.buffer[..take]);
+                    self.buffer.drain(..take);
+                    stream
+                        .send_data(data, false)
+                        .map_err(std::io::Error::other)?;
+                    if take == remaining {
+                        self.chunk_state = ChunkStreamState::TrailerCrLf;
+                    } else {
+                        self.chunk_state = ChunkStreamState::Data(remaining - take);
+                        break;
+                    }
+                }
+                ChunkStreamState::TrailerCrLf => {
+                    if self.buffer.len() < 2 {
+                        break;
+                    }
+                    if &self.buffer[..2] == b"\r\n" {
+                        self.buffer.drain(..2);
+                    }
+                    self.chunk_state = ChunkStreamState::SizeLine;
+                }
+                ChunkStreamState::Done => break,
+            }
+        }
+        Ok(())
+    }
+
+    fn maybe_start_streaming(&mut self) -> std::io::Result<()> {
+        if self.stream.is_some() {
+            return self.drain_chunked();
+        }
+        let Some(pos) = self.buffer.windows(4).position(|w| w == b"\r\n\r\n") else {
+            return Ok(());
+        };
+        let head = self.buffer[..pos].to_vec();
+        let (status, headers, _) = parse_http1_response(&head);
+        let is_chunked = headers.iter().any(|(k, v)| {
+            k.eq_ignore_ascii_case("transfer-encoding")
+                && v.split(',')
+                    .any(|token| token.trim().eq_ignore_ascii_case("chunked"))
+        });
+        if !is_chunked {
+            return Ok(());
+        }
+        let Some(ref mut respond) = self.respond else {
+            return Ok(());
+        };
+        let resp = Self::build_h2_response(status, &headers)?;
+        let stream = respond
+            .send_response(resp, false)
+            .map_err(std::io::Error::other)?;
+        self.stream = Some(stream);
+        self.buffer.drain(..pos + 4);
+        self.drain_chunked()
+    }
+
+    /// Finish writing any remaining HTTP/2 frames for this stream.
+    async fn finalize(mut self) -> crate::Result<()> {
+        if let Some(mut stream) = self.stream.take() {
+            if !self.chunked_ended {
+                let _ = stream.send_data(Bytes::new(), true);
+            }
+            return Ok(());
+        }
+
+        let Some(respond) = self.respond.take() else {
+            return Ok(());
+        };
+
         // If the pipeline wrote nothing (e.g. upstream forwarding failed
-        // without producing a client-facing response — see the error branch
-        // of `process_request`), send a 502 so the h2 stream is closed
-        // cleanly rather than left hanging.
+        // without producing a client-facing response), send a 502 so the h2
+        // stream closes cleanly rather than hanging.
         if self.buffer.is_empty() {
             let resp = http::Response::builder()
                 .status(502)
@@ -2682,31 +3136,10 @@ impl H2ResponseWriter {
         }
 
         let (status, headers, body) = parse_http1_response(&self.buffer);
-        let mut builder = http::Response::builder().status(status);
-        for (name, value) in &headers {
-            let lower = name.to_lowercase();
-            // Strip hop-by-hop and length headers — HTTP/2 frames carry their
-            // own length and forbid connection-specific headers
-            // (RFC 7540 §8.1.2.2).
-            if matches!(
-                lower.as_str(),
-                "content-length" | "transfer-encoding" | "connection" | "keep-alive"
-            ) {
-                continue;
-            }
-            if let (Ok(n), Ok(v)) = (
-                http::HeaderName::from_bytes(name.as_bytes()),
-                http::HeaderValue::from_str(value),
-            ) {
-                builder = builder.header(n, v);
-            }
-        }
-
+        let resp = Self::build_h2_response(status, &headers)
+            .map_err(|e| Error::Proxy(format!("h2 response build: {}", e)))?;
         let body_bytes = body.unwrap_or_default();
         let end_stream = body_bytes.is_empty();
-        let resp = builder
-            .body(())
-            .map_err(|e| Error::Proxy(format!("h2 response build: {}", e)))?;
         let mut stream = respond
             .send_response(resp, end_stream)
             .map_err(|e| Error::Proxy(format!("h2 send_response: {}", e)))?;
@@ -2719,13 +3152,23 @@ impl H2ResponseWriter {
     }
 }
 
-impl tokio::io::AsyncWrite for H2ResponseWriter {
+impl tokio::io::AsyncWrite for H2ResponseWriter<'_> {
     fn poll_write(
         self: std::pin::Pin<&mut Self>,
         _cx: &mut std::task::Context<'_>,
         buf: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        self.get_mut().buffer.extend_from_slice(buf);
+        let this = self.get_mut();
+        if this.buffer.len().saturating_add(buf.len()) > MAX_HTTP_BODY_BYTES {
+            return std::task::Poll::Ready(Err(std::io::Error::other(format!(
+                "HTTP/2 response buffer exceeds {} byte limit",
+                MAX_HTTP_BODY_BYTES
+            ))));
+        }
+        this.buffer.extend_from_slice(buf);
+        if let Err(e) = this.maybe_start_streaming() {
+            return std::task::Poll::Ready(Err(e));
+        }
         std::task::Poll::Ready(Ok(buf.len()))
     }
 
@@ -2830,7 +3273,7 @@ mod tests {
     fn test_h2_response_writer_buffers_writes() {
         use tokio::io::AsyncWriteExt;
 
-        let mut writer = H2ResponseWriter::new();
+        let mut writer = H2ResponseWriter::new_buffered();
         // Simulate the pipeline writing an HTTP/1.1 response.
         let data = b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\n\r\n{\"ok\":true}";
         tokio::runtime::Runtime::new().unwrap().block_on(async {

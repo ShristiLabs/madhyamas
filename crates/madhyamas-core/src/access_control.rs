@@ -41,7 +41,11 @@ enum AclEntry {
 impl AclEntry {
     /// Returns `true` if `addr` falls inside this entry's network range.
     fn contains(&self, addr: &IpAddr) -> bool {
-        match (self, addr) {
+        let normalized = match addr {
+            IpAddr::V6(v6) => v6.to_ipv4_mapped().map(IpAddr::V4).unwrap_or(*addr),
+            other => *other,
+        };
+        match (self, &normalized) {
             (AclEntry::V4 { network, mask }, IpAddr::V4(v4)) => {
                 (u32::from_be_bytes(v4.octets()) & mask) == *network
             }
@@ -177,7 +181,10 @@ impl std::fmt::Debug for AccessControlList {
 fn is_loopback(addr: &IpAddr) -> bool {
     match addr {
         IpAddr::V4(v4) => v4.is_loopback(),
-        IpAddr::V6(v6) => v6.is_loopback(),
+        IpAddr::V6(v6) => v6
+            .to_ipv4_mapped()
+            .map(|v4| v4.is_loopback())
+            .unwrap_or_else(|| v6.is_loopback()),
     }
 }
 

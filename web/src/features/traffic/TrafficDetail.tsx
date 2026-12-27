@@ -243,16 +243,18 @@ export function TrafficDetail({ entry }: TrafficDetailProps) {
                 {/* Request Headers Table */}
                 <div>
                   <h4 className="font-semibold mb-2 text-sm">Headers</h4>
-                  <HeadersTable headers={entry.request.headers} />
+                  <HeadersTable headers={entry.request.headers} rawHeaders={entry.request.raw_headers} />
                 </div>
 
                 {/* Request Body */}
                 <div>
                   <h4 className="font-semibold mb-2 text-sm">Body</h4>
                   <BodyView
+                    key={`req-${entry.id}`}
                     body={entry.request.body}
                     contentType={entry.request.content_type}
                     headers={entry.request.headers}
+                    entryId={entry.id}
                   />
                 </div>
               </>
@@ -320,13 +322,14 @@ export function TrafficDetail({ entry }: TrafficDetailProps) {
                     {/* Response Headers Table */}
                     <div>
                       <h4 className="font-semibold mb-2 text-sm">Headers</h4>
-                      <HeadersTable headers={entry.response.headers} />
+                      <HeadersTable headers={entry.response.headers} rawHeaders={entry.response.raw_headers} />
                     </div>
 
                     {/* Response Body */}
                     <div>
                       <h4 className="font-semibold mb-2 text-sm">Body</h4>
                       <BodyView
+                        key={`resp-${entry.id}`}
                         body={entry.response.body}
                         contentType={entry.response.content_type}
                         headers={entry.response.headers}
@@ -448,18 +451,24 @@ interface BodyViewProps {
   entryId?: string;
 }
 
+function getHeaderEntries(
+  headers: Record<string, string>,
+  rawHeaders?: [string, string][],
+): [string, string][] {
+  return rawHeaders && rawHeaders.length > 0 ? rawHeaders : Object.entries(headers);
+}
+
 function formatRawRequest(entry: TrafficEntry): string {
   const req = entry.request;
   const version = req.http_version || "HTTP/1.1";
   const target = req.path || "/";
   const lines: string[] = [`${req.method} ${target} ${version}`];
-  const hasHost = Object.keys(req.headers).some(
-    (k) => k.toLowerCase() === "host",
-  );
+  const entries = getHeaderEntries(req.headers, req.raw_headers);
+  const hasHost = entries.some(([k]) => k.toLowerCase() === "host");
   if (!hasHost && req.host) {
     lines.push(`Host: ${req.host}`);
   }
-  for (const [k, v] of Object.entries(req.headers)) {
+  for (const [k, v] of entries) {
     lines.push(`${k}: ${v}`);
   }
   if (req.body !== undefined && req.body !== "") {
@@ -474,7 +483,7 @@ function formatRawResponse(entry: TrafficEntry): string {
   const version = resp.http_version || "HTTP/1.1";
   const statusText = resp.status_message ? ` ${resp.status_message}` : "";
   const lines: string[] = [`${version} ${resp.status_code}${statusText}`];
-  for (const [k, v] of Object.entries(resp.headers)) {
+  for (const [k, v] of getHeaderEntries(resp.headers, resp.raw_headers)) {
     lines.push(`${k}: ${v}`);
   }
   if (resp.body !== undefined && resp.body !== "") {
@@ -512,8 +521,14 @@ function RawMessageView({
   );
 }
 
-function HeadersTable({ headers }: { headers: Record<string, string> }) {
-  const entries = Object.entries(headers);
+function HeadersTable({
+  headers,
+  rawHeaders,
+}: {
+  headers: Record<string, string>;
+  rawHeaders?: [string, string][];
+}) {
+  const entries = getHeaderEntries(headers, rawHeaders);
 
   if (entries.length === 0) {
     return <div className="text-muted-foreground text-sm">No headers</div>;
@@ -1063,6 +1078,7 @@ function BodyView({ body, contentType, headers, entryId }: BodyViewProps) {
   const [searchTerm, setSearchTerm] = useState("");
   const [showDecompressed, setShowDecompressed] = useState(true);
   const [showAsImage, setShowAsImage] = useState(true);
+  const [imageError, setImageError] = useState(false);
   const [queryMode, setQueryMode] = useState<JsonQueryMode>("none");
   const [queryString, setQueryString] = useState("");
   const [binaryViewMode, setBinaryViewMode] = useState<
@@ -1622,20 +1638,18 @@ function BodyView({ body, contentType, headers, entryId }: BodyViewProps) {
       {isImage && showAsImage && imageDataUrl ? (
         <div className="space-y-2">
           <div className="border rounded-md p-4 bg-muted/30 flex items-center justify-center min-h-[100px]">
-            <img
-              src={imageDataUrl}
-              alt="Response body"
-              className="max-w-full max-h-[600px] object-contain rounded"
-              onError={(e) => {
-                const target = e.currentTarget;
-                target.style.display = "none";
-                const parent = target.parentElement;
-                if (parent) {
-                  parent.innerHTML =
-                    '<p class="text-muted-foreground text-sm">Failed to render image. Try downloading instead.</p>';
-                }
-              }}
-            />
+            {imageError ? (
+              <p className="text-muted-foreground text-sm">
+                Failed to render image. Try downloading instead.
+              </p>
+            ) : (
+              <img
+                src={imageDataUrl}
+                alt="Response body"
+                className="max-w-full max-h-[600px] object-contain rounded"
+                onError={() => setImageError(true)}
+              />
+            )}
           </div>
           {rawBytes && (
             <p className="text-xs text-muted-foreground">
@@ -1696,18 +1710,22 @@ function escapeRegex(str: string): string {
   return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
 }
 
+function shellEscapeSingle(str: string): string {
+  return str.replace(/'/g, "'\\''");
+}
+
 function generateCurl(entry: TrafficEntry): string {
   const req = entry.request;
-  let cmd = `curl -X ${req.method} '${req.url}'`;
+  let cmd = `curl -X '${shellEscapeSingle(req.method)}' '${shellEscapeSingle(req.url)}'`;
 
-  for (const [key, value] of Object.entries(req.headers)) {
+  for (const [key, value] of getHeaderEntries(req.headers, req.raw_headers)) {
     if (!["host", "content-length", "connection"].includes(key.toLowerCase())) {
-      cmd += ` \\\n  -H '${key}: ${value.replace(/'/g, "'\\''")}'`;
+      cmd += ` \\\n  -H '${shellEscapeSingle(key)}: ${shellEscapeSingle(value)}'`;
     }
   }
 
   if (req.body) {
-    cmd += ` \\\n  -d '${req.body.replace(/'/g, "'\\''")}'`;
+    cmd += ` \\\n  -d '${shellEscapeSingle(req.body)}'`;
   }
 
   return cmd;
@@ -1715,11 +1733,11 @@ function generateCurl(entry: TrafficEntry): string {
 
 function generateHttpie(entry: TrafficEntry): string {
   const req = entry.request;
-  let cmd = `http ${req.method} '${req.url}'`;
+  let cmd = `http '${shellEscapeSingle(req.method)}' '${shellEscapeSingle(req.url)}'`;
 
-  for (const [key, value] of Object.entries(req.headers)) {
+  for (const [key, value] of getHeaderEntries(req.headers, req.raw_headers)) {
     if (!["host", "content-length", "connection"].includes(key.toLowerCase())) {
-      cmd += ` \\\n  '${key}: ${value.replace(/'/g, "'\\''")}'`;
+      cmd += ` \\\n  '${shellEscapeSingle(key)}: ${shellEscapeSingle(value)}'`;
     }
   }
 
@@ -1727,10 +1745,10 @@ function generateHttpie(entry: TrafficEntry): string {
     try {
       const json = JSON.parse(req.body);
       for (const [key, value] of Object.entries(json)) {
-        cmd += ` \\\n  ${key}=${JSON.stringify(value)}`;
+        cmd += ` \\\n  '${shellEscapeSingle(key)}:=${shellEscapeSingle(JSON.stringify(value))}'`;
       }
     } catch {
-      cmd += ` \\\n  <<< '${req.body.replace(/'/g, "'\\''")}'`;
+      cmd += ` \\\n  <<< '${shellEscapeSingle(req.body)}'`;
     }
   }
 
@@ -1756,7 +1774,7 @@ function generateFetch(entry: TrafficEntry): string {
     options.body = req.body;
   }
 
-  return `fetch('${req.url}', ${JSON.stringify(options, null, 2)})
+  return `fetch(${JSON.stringify(req.url)}, ${JSON.stringify(options, null, 2)})
   .then(response => response.json())
   .then(data => console.log(data))
   .catch(error => console.error('Error:', error));`;
@@ -1764,16 +1782,16 @@ function generateFetch(entry: TrafficEntry): string {
 
 function generateWget(entry: TrafficEntry): string {
   const req = entry.request;
-  let cmd = `wget --method=${req.method} '${req.url}'`;
+  let cmd = `wget --method='${shellEscapeSingle(req.method)}' '${shellEscapeSingle(req.url)}'`;
 
-  for (const [key, value] of Object.entries(req.headers)) {
+  for (const [key, value] of getHeaderEntries(req.headers, req.raw_headers)) {
     if (!["host", "content-length", "connection"].includes(key.toLowerCase())) {
-      cmd += ` \\\n  --header='${key}: ${value.replace(/'/g, "'\\''")}'`;
+      cmd += ` \\\n  --header='${shellEscapeSingle(key)}: ${shellEscapeSingle(value)}'`;
     }
   }
 
   if (req.body) {
-    cmd += ` \\\n  --body-data='${req.body.replace(/'/g, "'\\''")}'`;
+    cmd += ` \\\n  --body-data='${shellEscapeSingle(req.body)}'`;
   }
 
   cmd += " -O -";
@@ -1793,12 +1811,13 @@ function generateHAR(entry: TrafficEntry): string {
             method: entry.request.method,
             url: entry.request.url,
             httpVersion: entry.request.http_version || "HTTP/1.1",
-            headers: Object.entries(entry.request.headers).map(
-              ([name, value]) => ({
-                name,
-                value,
-              }),
-            ),
+            headers: getHeaderEntries(
+              entry.request.headers,
+              entry.request.raw_headers,
+            ).map(([name, value]) => ({
+              name,
+              value,
+            })),
             queryString: [],
             postData: entry.request.body
               ? {
@@ -1814,12 +1833,13 @@ function generateHAR(entry: TrafficEntry): string {
                 status: entry.response.status_code,
                 statusText: entry.response.status_message || "",
                 httpVersion: entry.response.http_version || "HTTP/1.1",
-                headers: Object.entries(entry.response.headers).map(
-                  ([name, value]) => ({
-                    name,
-                    value,
-                  }),
-                ),
+                headers: getHeaderEntries(
+                  entry.response.headers,
+                  entry.response.raw_headers,
+                ).map(([name, value]) => ({
+                  name,
+                  value,
+                })),
                 content: {
                   size: entry.response.body?.length || 0,
                   mimeType: entry.response.content_type || "text/plain",

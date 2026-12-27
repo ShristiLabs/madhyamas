@@ -93,13 +93,13 @@ impl TrafficCommands {
                 let mut query_parts: Vec<String> = Vec::new();
 
                 if let Some(ref filter) = args.filter {
-                    query_parts.push(format!("filter={}", filter));
+                    query_parts.push(format!("url={}", encode_query_value(filter)));
                 }
                 if let Some(ref method) = args.method {
-                    query_parts.push(format!("method={}", method));
+                    query_parts.push(format!("method={}", encode_query_value(method)));
                 }
                 if let Some(status) = args.status {
-                    query_parts.push(format!("status={}", status));
+                    query_parts.push(format!("status_code={}", status));
                 }
                 query_parts.push(format!("limit={}", args.limit));
 
@@ -128,7 +128,10 @@ impl TrafficCommands {
             TrafficCommands::Search(args) => {
                 let client = ApiClient::new(api_url, auth.clone());
                 let result = client
-                    .get(&format!("traffic/search?q={}", args.query))
+                    .get(&format!(
+                        "traffic?search={}",
+                        encode_query_value(&args.query)
+                    ))
                     .await?;
                 if args.json {
                     println!("{}", serde_json::to_string_pretty(&result)?);
@@ -143,8 +146,10 @@ impl TrafficCommands {
             }
             TrafficCommands::Clear => {
                 let client = ApiClient::new(api_url, auth.clone());
-                let result = client.delete("traffic").await?;
-                println!("{}", serde_json::to_string_pretty(&result)?);
+                client
+                    .post_void("traffic/clear", serde_json::json!({}))
+                    .await?;
+                println!("Cleared all traffic.");
             }
             TrafficCommands::ImportHar(args) => {
                 let file_content = std::fs::read_to_string(&args.file).map_err(|e| {
@@ -211,11 +216,27 @@ fn print_traffic_list(result: &Value) {
         println!("{}", "-".repeat(100));
         for entry in entries {
             let id = entry.get("id").and_then(|v| v.as_str()).unwrap_or("-");
-            let method = entry.get("method").and_then(|v| v.as_str()).unwrap_or("-");
-            let status = entry.get("status").and_then(|v| v.as_u64()).unwrap_or(0);
-            let url = entry.get("url").and_then(|v| v.as_str()).unwrap_or("-");
-            let url_truncated = if url.len() > 50 {
-                format!("{}...", &url[..47])
+            let method = entry
+                .get("request")
+                .and_then(|r| r.get("method"))
+                .or_else(|| entry.get("method"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let status = entry
+                .get("response")
+                .and_then(|r| r.get("status_code"))
+                .or_else(|| entry.get("status"))
+                .and_then(|v| v.as_u64())
+                .unwrap_or(0);
+            let url = entry
+                .get("request")
+                .and_then(|r| r.get("url"))
+                .or_else(|| entry.get("url"))
+                .and_then(|v| v.as_str())
+                .unwrap_or("-");
+            let url_truncated = if url.chars().count() > 50 {
+                let prefix: String = url.chars().take(47).collect();
+                format!("{}...", prefix)
             } else {
                 url.to_string()
             };
@@ -237,4 +258,17 @@ fn print_traffic_detail(result: &Value) {
         "{}",
         serde_json::to_string_pretty(result).unwrap_or_default()
     );
+}
+
+fn encode_query_value(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for byte in raw.bytes() {
+        match byte {
+            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' | b'.' | b'~' => {
+                out.push(byte as char);
+            }
+            _ => out.push_str(&format!("%{:02X}", byte)),
+        }
+    }
+    out
 }

@@ -219,18 +219,15 @@ impl PluginRegistry {
     /// Callers can invoke this outside a mutex and merge via
     /// [`Self::apply_refresh`].
     pub async fn fetch_remote_entries(url: &str) -> crate::Result<Vec<RegistryEntry>> {
-        let client = reqwest::Client::builder()
-            .connect_timeout(std::time::Duration::from_secs(5))
-            .timeout(std::time::Duration::from_secs(15))
-            .user_agent(concat!("madhyamas/", env!("CARGO_PKG_VERSION")))
-            .build()
-            .map_err(|e| crate::Error::Config(format!("registry http client: {}", e)))?;
-
-        let resp = client
-            .get(url)
-            .send()
-            .await
-            .map_err(|e| crate::Error::Config(format!("registry fetch: {}", e)))?;
+        const MAX_REGISTRY_BYTES: usize = 10 * 1024 * 1024;
+        let resp = super::fetch_public_url(
+            url,
+            Some(std::time::Duration::from_secs(5)),
+            std::time::Duration::from_secs(15),
+            Some(concat!("madhyamas/", env!("CARGO_PKG_VERSION"))),
+            "registry fetch",
+        )
+        .await?;
 
         if !resp.status().is_success() {
             return Err(crate::Error::Config(format!(
@@ -238,15 +235,28 @@ impl PluginRegistry {
                 resp.status()
             )));
         }
+        if let Some(len) = resp.content_length() {
+            if len > MAX_REGISTRY_BYTES as u64 {
+                return Err(crate::Error::Config(
+                    "registry catalog exceeds maximum allowed size".into(),
+                ));
+            }
+        }
 
-        // Read body as text first, then parse — gives better error messages
-        // and avoids HTTP/2 framing issues with .json().
-        let body = resp
-            .text()
+        // Read body as bytes first (bounded) then decode UTF-8.
+        let raw = resp
+            .bytes()
             .await
             .map_err(|e| crate::Error::Config(format!("registry body read: {}", e)))?;
+        if raw.len() > MAX_REGISTRY_BYTES {
+            return Err(crate::Error::Config(
+                "registry catalog exceeds maximum allowed size".into(),
+            ));
+        }
+        let body = std::str::from_utf8(&raw)
+            .map_err(|e| crate::Error::Config(format!("registry body utf-8: {}", e)))?;
 
-        let catalog: Catalog = serde_json::from_str(&body)
+        let catalog: Catalog = serde_json::from_str(body)
             .map_err(|e| crate::Error::Config(format!("registry catalog parse: {}", e)))?;
 
         info!(

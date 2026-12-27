@@ -1,7 +1,4 @@
-import { useMemo, useState } from 'react'
-import Prism from 'prismjs'
-import 'prismjs/components/prism-json'
-import 'prismjs/themes/prism-tomorrow.css'
+import { useMemo, useState, type ReactNode } from 'react'
 import { JsonView as ReactJsonView, darkStyles } from 'react-json-view-lite'
 import 'react-json-view-lite/dist/index.css'
 import { Braces, Code2, Copy, Minimize2, Maximize2, Search } from 'lucide-react'
@@ -30,19 +27,27 @@ export function JsonView({ data, searchTerm }: JsonViewProps) {
       : JSON.stringify(data)
   }, [data, isPrettified])
 
-  // Syntax-highlight the JSON string with Prism
-  const highlightedHtml = useMemo(() => {
+  // Safely highlight search matches as React nodes (avoids dangerouslySetInnerHTML
+  // and never splits HTML entities).
+  const renderedCode = useMemo((): ReactNode => {
     if (!jsonStr) return ''
-    try {
-      return Prism.highlight(jsonStr, Prism.languages.json, 'json')
-    } catch {
-      // Fallback: escape HTML
-      return jsonStr
-        .replace(/&/g, '&amp;')
-        .replace(/</g, '&lt;')
-        .replace(/>/g, '&gt;')
-    }
-  }, [jsonStr])
+    if (!search) return jsonStr
+    const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
+    const re = new RegExp(`(${escaped})`, 'gi')
+    const parts = jsonStr.split(re)
+    return parts.map((part, idx) =>
+      idx % 2 === 1 ? (
+        <mark
+          key={idx}
+          style={{ backgroundColor: 'rgba(250, 204, 21, 0.4)', borderRadius: '2px', color: 'inherit' }}
+        >
+          {part}
+        </mark>
+      ) : (
+        part
+      ),
+    )
+  }, [jsonStr, search])
 
   // Check if search term matches anything in the data
   const hasMatch = useMemo(() => {
@@ -70,19 +75,6 @@ export function JsonView({ data, searchTerm }: JsonViewProps) {
   const handleCopy = async () => {
     await navigator.clipboard.writeText(jsonStr)
   }
-
-  // Highlight search term in the syntax-highlighted HTML
-  const finalHtml = useMemo(() => {
-    if (!search || !highlightedHtml) return highlightedHtml
-    // Escape the search term for use in regex
-    const escaped = search.replace(/[.*+?^${}()|[\]\\]/g, '\\$&')
-    // Only highlight in text content, not in HTML tags
-    // Split by HTML tags and only process text nodes
-    return highlightedHtml.replace(/(<[^>]*>)|([^<]+)/g, (_, tag, text) => {
-      if (tag) return tag
-      return text.replace(new RegExp(`(${escaped})`, 'gi'), '<mark style="background-color: rgba(250, 204, 21, 0.4); border-radius: 2px;">$1</mark>')
-    })
-  }, [highlightedHtml, search])
 
   if (search && !hasMatch) {
     return (
@@ -120,10 +112,7 @@ export function JsonView({ data, searchTerm }: JsonViewProps) {
           className="font-mono text-sm bg-[#2d2d2d] text-[#ccc] p-3 rounded-md overflow-x-auto whitespace-pre"
           style={{ margin: 0 }}
         >
-          <code
-            className="language-json"
-            dangerouslySetInnerHTML={{ __html: finalHtml || jsonStr }}
-          />
+          <code className="language-json">{renderedCode}</code>
         </pre>
       ) : (
         <div className="font-mono text-sm bg-muted rounded-md p-3 overflow-x-auto">

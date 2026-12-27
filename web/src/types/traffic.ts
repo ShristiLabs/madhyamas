@@ -4,6 +4,8 @@ export interface RequestData {
   host: string
   path: string
   headers: Record<string, string>
+  /** Lossless ordered header list, populated when duplicate header names exist. */
+  raw_headers?: [string, string][]
   body?: string
   content_type?: string
   /** HTTP protocol version negotiated with the proxy (e.g. "HTTP/1.1", "HTTP/2"). */
@@ -43,6 +45,8 @@ export interface ResponseData {
   status_code: number
   status_message?: string
   headers: Record<string, string>
+  /** Lossless ordered header list, populated when duplicate header names exist. */
+  raw_headers?: [string, string][]
   body?: string
   content_type?: string
   duration_ms: number

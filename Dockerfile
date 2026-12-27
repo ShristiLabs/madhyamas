@@ -27,7 +27,7 @@ RUN npm run build
 # BUILD_TIER build-arg selects the feature set:
 #   enterprise (default) — cargo build --release -p madhyamas
 #   oss                  — cargo build --release --no-default-features -p madhyamas
-FROM rust:alpine AS builder
+FROM rust:1.101-alpine AS builder
 
 ARG BUILD_TIER=enterprise
 
@@ -121,7 +121,7 @@ RUN --mount=type=secret,id=licensing_token,required=true \
     fi
 
 # Runtime stage
-FROM alpine:3.19
+FROM alpine:3.21
 
 RUN apk add --no-cache ca-certificates openssl
 
@@ -146,10 +146,11 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s --retries=3 \
     CMD wget --no-verbose --tries=1 --spider http://localhost:3001/health || exit 1
 
 # Default configuration
+ENV MADHYAMAS_HOST=0.0.0.0
 ENV MADHYAMAS_PROXY_PORT=8888
 ENV MADHYAMAS_API_PORT=3001
 ENV MADHYAMAS_DATA_DIR=/data
-ENV MADHYAMAS_LOG_LEVEL=info
+ENV RUST_LOG=info
 
 ENTRYPOINT ["madhyamas"]
 CMD []

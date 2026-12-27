@@ -360,11 +360,20 @@ impl ScriptRuntime {
             return script.source.clone();
         }
         let consumer = format!("script:{}", script.id);
+        let escape_js = |s: String| {
+            s.replace('\\', "\\\\")
+                .replace('"', "\\\"")
+                .replace('\'', "\\'")
+                .replace('\r', "\\r")
+                .replace('\n', "\\n")
+                .replace('\u{2028}', "\\u2028")
+                .replace('\u{2029}', "\\u2029")
+        };
         expand_str(
             &script.source,
             &grants,
-            &|name| std::env::var(name).ok(),
-            &|name| service.get(name, &consumer),
+            &|name| std::env::var(name).ok().map(escape_js),
+            &|name| service.get(name, &consumer).map(escape_js),
         )
     }
 

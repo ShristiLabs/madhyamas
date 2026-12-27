@@ -313,6 +313,7 @@ jobs:
   # =============================================================================
   build-snap:
     name: Build Snap Package
+    needs: test-gate
     runs-on: ubuntu-latest
     continue-on-error: true
     steps:
@@ -327,10 +328,12 @@ jobs:
         run: echo "VERSION=${RELEASE_VERSION:-${GITHUB_REF#refs/tags/v}}" >> $GITHUB_OUTPUT
 
       - name: Copy snapcraft file
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
           mkdir -p snap
           # Update version in snapcraft.yaml
-          sed -i "s/^version: .*/version: '${{ steps.version.outputs.VERSION }}'/" packaging/linux/snap/madhyamas.snapcraft.yaml
+          sed -i "s/^version: .*/version: '${VERSION}'/" packaging/linux/snap/madhyamas.snapcraft.yaml
           cp packaging/linux/snap/madhyamas.snapcraft.yaml snap/snapcraft.yaml
 
       - name: Build Snap
@@ -338,8 +341,11 @@ jobs:
         id: snapcraft
 
       - name: Rename snap file
+        env:
+          SNAP_FILE: ${{ steps.snapcraft.outputs.snap }}
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
-          mv ${{ steps.snapcraft.outputs.snap }} madhyamas-v${{ steps.version.outputs.VERSION }}.snap
+          mv "$SNAP_FILE" "madhyamas-v${VERSION}.snap"
 
       - name: Upload Snap artifact
         uses: actions/upload-artifact@v4
@@ -352,6 +358,7 @@ jobs:
   # =============================================================================
   build-rpm:
     name: Build RPM Package
+    needs: test-gate
     runs-on: ubuntu-latest
     container: fedora:latest
     continue-on-error: true
@@ -380,18 +387,22 @@ jobs:
         run: echo "VERSION=${RELEASE_VERSION:-${GITHUB_REF#refs/tags/v}}" >> $GITHUB_OUTPUT
 
       - name: Copy spec file
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
           # Update version in spec file
-          sed -i "s/^Version: .*/Version: ${{ steps.version.outputs.VERSION }}/" packaging/linux/rpm/madhyamas.spec
+          sed -i "s/^Version: .*/Version: ${VERSION}/" packaging/linux/rpm/madhyamas.spec
           cp packaging/linux/rpm/madhyamas.spec ~/rpmbuild/SPECS/
           if [ -f packaging/linux/rpm/madhyamas.service ]; then
             cp packaging/linux/rpm/madhyamas.service ~/rpmbuild/SOURCES/
           fi
 
       - name: Create source tarball
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
-          tar -czvf ~/rpmbuild/SOURCES/v${{ steps.version.outputs.VERSION }}.tar.gz \
-            --transform "s,^,madhyamas-${{ steps.version.outputs.VERSION }}/," \
+          tar -czvf "$HOME/rpmbuild/SOURCES/v${VERSION}.tar.gz" \
+            --transform "s,^,madhyamas-${VERSION}/," \
             --exclude='.git' --exclude='target' --exclude='node_modules' .
 
       - name: Build RPM
@@ -471,8 +482,9 @@ jobs:
 
       - name: Extract changelog section
         id: changelog
+        env:
+          VERSION: ${{ steps.version.outputs.VERSION }}
         run: |
-          VERSION="${{ steps.version.outputs.VERSION }}"
           # Extract the changelog section for this version
           if grep -q "## \[$VERSION\]" CHANGELOG.md; then
             NOTES=$(awk "/## \[$VERSION\]/{found=1; next} /^## \[/{found=0} found" CHANGELOG.md | sed '/^$/d; /^###/d' | head -20)
@@ -624,7 +636,7 @@ jobs:
         run: |
           mkdir -p checksums
           for target in x86_64-apple-darwin aarch64-apple-darwin x86_64-unknown-linux-gnu aarch64-unknown-linux-gnu; do
-            curl -sL "https://github.com/${{ github.repository }}/releases/download/v${{ steps.version.outputs.VERSION }}/madhyamas-oss-v${{ steps.version.outputs.VERSION }}-${target}.tar.gz.sha256" -o "checksums/madhyamas-${target}.sha256" || true
+            curl -fsSL "https://github.com/${{ github.repository }}/releases/download/v${{ steps.version.outputs.VERSION }}/madhyamas-oss-v${{ steps.version.outputs.VERSION }}-${target}.tar.gz.sha256" -o "checksums/madhyamas-${target}.sha256" || rm -f "checksums/madhyamas-${target}.sha256"
           done
 
       - name: Update Homebrew formula (version + SHA256)
@@ -659,7 +671,8 @@ jobs:
           # Clone the homebrew-tap repo, copy the updated formula, and push
           REPO_OWNER=$(echo "${{ github.repository }}" | cut -d'/' -f1)
           REPO_ROOT="$GITHUB_WORKSPACE"
-          git clone "https://x-access-token:${HOMEBREW_TAP_TOKEN}@github.com/${REPO_OWNER}/homebrew-tap.git" /tmp/homebrew-tap
+          AUTH_HEADER=$(printf 'x-access-token:%s' "$HOMEBREW_TAP_TOKEN" | base64 -w0)
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" clone "https://github.com/${REPO_OWNER}/homebrew-tap.git" /tmp/homebrew-tap
           cd /tmp/homebrew-tap
           mkdir -p Formula
           cp "${REPO_ROOT}/packaging/homebrew/madhyamas.rb" Formula/madhyamas.rb
@@ -668,7 +681,7 @@ jobs:
           git add Formula/madhyamas.rb
           git commit -m "Update madhyamas to v${{ steps.version.outputs.VERSION }}"
           # Empty repo may not have main branch yet; push to HEAD:main
-          git push origin HEAD:main
+          git -c http.https://github.com/.extraheader="AUTHORIZATION: basic ${AUTH_HEADER}" push origin HEAD:main
 
   # =============================================================================
   # Publish to Chocolatey
@@ -704,7 +717,7 @@ jobs:
         shell: bash
         run: |
           VERSION="${{ steps.version.outputs.VERSION }}"
-          curl -sL "https://github.com/${{ github.repository }}/releases/download/v${VERSION}/madhyamas-oss-v${VERSION}-x86_64-pc-windows-msvc.zip.sha256" -o /tmp/win_checksum.txt
+          curl -fsSL "https://github.com/${{ github.repository }}/releases/download/v${VERSION}/madhyamas-oss-v${VERSION}-x86_64-pc-windows-msvc.zip.sha256" -o /tmp/win_checksum.txt
           # Extract just the hash (first field of sha256sum output)
           WIN_SHA256=$(awk '{print $1}' /tmp/win_checksum.txt)
           echo "WIN_SHA256=${WIN_SHA256}" >> $GITHUB_ENV
@@ -898,7 +911,7 @@ jobs:
           secrets: |
             licensing_token=${{ secrets.LICENSING_TOKEN }}
           tags: |
-            ghcr.io/${{ steps.version.outputs.IMAGE_NAME }}:latest
+            ${{ !contains(steps.version.outputs.VERSION, '-') && format('ghcr.io/{0}:latest', steps.version.outputs.IMAGE_NAME) || '' }}
             ghcr.io/${{ steps.version.outputs.IMAGE_NAME }}:${{ steps.version.outputs.VERSION }}
             ghcr.io/${{ steps.version.outputs.IMAGE_NAME }}:${{ steps.version.outputs.MAJOR_MINOR }}
           cache-from: type=gha
@@ -916,7 +929,7 @@ jobs:
           secrets: |
             licensing_token=${{ secrets.LICENSING_TOKEN }}
           tags: |
-            ${{ secrets.DOCKERHUB_USERNAME }}/${{ steps.version.outputs.DH_IMAGE_NAME }}:latest
+            ${{ !contains(steps.version.outputs.VERSION, '-') && format('{0}/{1}:latest', secrets.DOCKERHUB_USERNAME, steps.version.outputs.DH_IMAGE_NAME) || '' }}
             ${{ secrets.DOCKERHUB_USERNAME }}/${{ steps.version.outputs.DH_IMAGE_NAME }}:${{ steps.version.outputs.VERSION }}
           cache-from: type=gha
           cache-to: type=gha,mode=max
@@ -966,8 +979,8 @@ jobs:
           sleep 30
           cargo publish -p madhyamas-mcp --token "$CRATES_TOKEN"
           sleep 30
-          # madhyamas: embedded-assets is not in default features, so default publish is fine
-          cargo publish -p madhyamas --token "$CRATES_TOKEN"
+          # madhyamas: disable default `enterprise` feature (unpublished BSL-1.1 crate)
+          cargo publish -p madhyamas --no-default-features --features grpc,scripting,plugins,wasm-runtime --token "$CRATES_TOKEN"
 
   # =============================================================================
   # SBOM generation — CycloneDX for both tiers

@@ -96,14 +96,14 @@ fn client_config(ca_pem: &[u8]) -> Arc<rustls::ClientConfig> {
     }
     // Explicit provider: under cargo-nextest each test is its own process,
     // so this helper must not rely on another test's install_default().
+    #[allow(deprecated)]
+    let provider = Arc::new(rustls::crypto::ring::default_provider());
     Arc::new(
-        rustls::ClientConfig::builder_with_provider(Arc::new(
-            rustls::crypto::ring::default_provider(),
-        ))
-        .with_safe_default_protocol_versions()
-        .expect("ring provider")
-        .with_root_certificates(roots)
-        .with_no_client_auth(),
+        rustls::ClientConfig::builder_with_provider(provider)
+            .with_safe_default_protocol_versions()
+            .expect("ring provider")
+            .with_root_certificates(roots)
+            .with_no_client_auth(),
     )
 }
 
@@ -113,6 +113,7 @@ async fn started_engine(
     acceptor: Option<Arc<tokio_rustls::TlsAcceptor>>,
     validator: Option<Arc<dyn ProxyAuthValidator>>,
 ) -> (String, Arc<TrafficStore>) {
+    #[allow(deprecated)]
     let _ = rustls::crypto::ring::default_provider().install_default();
 
     let store = TrafficStore::in_memory().await.expect("in-memory store");

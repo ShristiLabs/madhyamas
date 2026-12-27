@@ -11,7 +11,7 @@ use std::path::PathBuf;
 /// state — certs, traffic database, logs, config, autosave backups, and
 /// mirror output — onto a single mounted volume. Defaults to
 /// `~/.madhyamas` on all platforms.
-fn get_data_dir() -> PathBuf {
+pub(crate) fn get_data_dir() -> PathBuf {
     if let Ok(dir) = std::env::var("MADHYAMAS_DATA_DIR") {
         let trimmed = dir.trim();
         if !trimmed.is_empty() {
@@ -882,7 +882,8 @@ impl UpstreamProxyConfig {
                 )));
             }
         };
-        Ok(Some(format!("{}://{}:{}", scheme, self.host, self.port)))
+        let authority = crate::proxy::engine::format_host_port(&self.host, self.port);
+        Ok(Some(format!("{}://{}", scheme, authority)))
     }
 
     /// Whether Basic/SOCKS5 authentication credentials are configured.
@@ -903,10 +904,14 @@ impl UpstreamProxyConfig {
         if self.no_proxy_hosts.is_empty() {
             return false;
         }
-        let target = target_host.trim().trim_end_matches('.').to_lowercase();
-        if target.is_empty() {
+        let raw_target = target_host.trim().trim_end_matches('.').to_lowercase();
+        if raw_target.is_empty() {
             return false;
         }
+        // Strip optional `:port` (preserving IPv6 literals) before matching.
+        let target = crate::proxy::engine::parse_authority(&raw_target, 0)
+            .0
+            .to_string();
 
         for entry in &self.no_proxy_hosts {
             let entry = entry.trim().trim_end_matches('.').to_lowercase();
@@ -1180,11 +1185,40 @@ impl ProxyConfig {
         let json = serde_json::to_string_pretty(self)
             .map_err(|e| crate::Error::Config(format!("Failed to serialize config: {}", e)))?;
 
-        // Write atomically: write to a temp file then rename, so a crash
-        // during write doesn't corrupt the existing config.
-        let tmp_path = path.with_extension("json.tmp");
-        std::fs::write(&tmp_path, json)
-            .map_err(|e| crate::Error::Config(format!("Failed to write config file: {}", e)))?;
+        // Write atomically to a unique temp file with restrictive permissions
+        // (0600 on Unix, since config may contain proxy auth passwords), then
+        // rename so a crash or concurrent save never corrupts the file.
+        let pid = std::process::id();
+        let nanos = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let tmp_name = format!(
+            "{}.{}.{}.tmp",
+            path.file_name()
+                .and_then(|n| n.to_str())
+                .unwrap_or("config.json"),
+            pid,
+            nanos
+        );
+        let tmp_path = path.with_file_name(tmp_name);
+        {
+            use std::io::Write;
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut file = opts.open(&tmp_path).map_err(|e| {
+                crate::Error::Config(format!("Failed to create config temp file: {}", e))
+            })?;
+            file.write_all(json.as_bytes())
+                .map_err(|e| crate::Error::Config(format!("Failed to write config file: {}", e)))?;
+            file.flush()
+                .map_err(|e| crate::Error::Config(format!("Failed to flush config file: {}", e)))?;
+        }
         std::fs::rename(&tmp_path, path)
             .map_err(|e| crate::Error::Config(format!("Failed to rename config file: {}", e)))?;
 
@@ -1234,8 +1268,13 @@ impl ProxyConfig {
     }
 
     /// Whether SOCKS5 username/password authentication is configured.
+    /// Requires both username and password so partial configs cannot silently
+    /// reject every client or skip auth.
     pub fn socks_auth_enabled(&self) -> bool {
-        self.socks_auth_username.is_some()
+        self.socks_auth_username
+            .as_deref()
+            .is_some_and(|u| !u.is_empty())
+            && self.socks_auth_password.is_some()
     }
 
     /// Whether the HTTP proxy listener is wrapped in TLS (issue #110).

@@ -30,7 +30,12 @@ const SCHEMA_MOCK_RULES: &str = "CREATE TABLE IF NOT EXISTS mock_rules (
     created_at INTEGER NOT NULL,
     updated_at INTEGER NOT NULL,
     hit_count INTEGER NOT NULL DEFAULT 0,
-    device_id TEXT
+    device_id TEXT,
+    expiration TEXT,
+    version INTEGER NOT NULL DEFAULT 1,
+    version_history TEXT NOT NULL DEFAULT '[]',
+    response_schema TEXT,
+    response_script TEXT
 )";
 
 /// Schema for the `rewrite_rules` table.
@@ -112,6 +117,11 @@ struct MockRuleRow {
     updated_at: i64,
     hit_count: i64,
     device_id: Option<String>,
+    expiration: Option<String>,
+    version: i64,
+    version_history: String,
+    response_schema: Option<String>,
+    response_script: Option<String>,
 }
 
 /// Row shape for `rewrite_rules`.
@@ -212,6 +222,11 @@ const MOCK_RULES_ADDED_COLUMNS: &[(&str, &str)] = &[
     ("collection_id", "TEXT NOT NULL DEFAULT ''"),
     ("updated_at", "INTEGER NOT NULL DEFAULT 0"),
     ("device_id", "TEXT"),
+    ("expiration", "TEXT"),
+    ("version", "INTEGER NOT NULL DEFAULT 1"),
+    ("version_history", "TEXT NOT NULL DEFAULT '[]'"),
+    ("response_schema", "TEXT"),
+    ("response_script", "TEXT"),
 ];
 
 /// Intercept tables that gained the nullable `device_id` scope column
@@ -288,10 +303,17 @@ impl InterceptStoreBackend for SqliteInterceptStore {
         let tags = serde_json::to_string(&rule.tags)?;
         let collection_id = rule.collection_id.as_deref().unwrap_or("");
 
+        let expiration = rule
+            .expiration
+            .as_ref()
+            .map(serde_json::to_string)
+            .transpose()?;
+        let version_history = serde_json::to_string(&rule.version_history)?;
+
         sqlx::query(
             "INSERT OR REPLACE INTO mock_rules \
-             (id, name, description, tags, collection_id, condition, response_config, enabled, priority, created_at, updated_at, hit_count, device_id) \
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
+             (id, name, description, tags, collection_id, condition, response_config, enabled, priority, created_at, updated_at, hit_count, device_id, expiration, version, version_history, response_schema, response_script) \
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)",
         )
         .bind(&rule.id)
         .bind(&rule.name)
@@ -306,6 +328,11 @@ impl InterceptStoreBackend for SqliteInterceptStore {
         .bind(rule.updated_at.timestamp())
         .bind(rule.hit_count as i64)
         .bind(&rule.device_id)
+        .bind(&expiration)
+        .bind(rule.version as i64)
+        .bind(&version_history)
+        .bind(&rule.response_schema)
+        .bind(&rule.response_script)
         .execute(&self.pool)
         .await?;
         Ok(())
@@ -314,7 +341,8 @@ impl InterceptStoreBackend for SqliteInterceptStore {
     async fn load_mock_rules(&self) -> Result<Vec<MockRule>> {
         let rows: Vec<MockRuleRow> = sqlx::query_as::<_, MockRuleRow>(
             "SELECT id, name, description, tags, collection_id, condition, response_config, \
-             enabled, priority, created_at, updated_at, hit_count, device_id \
+             enabled, priority, created_at, updated_at, hit_count, device_id, \
+             expiration, version, version_history, response_schema, response_script \
              FROM mock_rules ORDER BY priority",
         )
         .fetch_all(&self.pool)
@@ -325,6 +353,11 @@ impl InterceptStoreBackend for SqliteInterceptStore {
             let condition = serde_json::from_str(&row.condition)?;
             let response_config = serde_json::from_str(&row.response_config)?;
             let tags: Vec<String> = serde_json::from_str(&row.tags).unwrap_or_default();
+            let expiration = row
+                .expiration
+                .as_deref()
+                .and_then(|s| serde_json::from_str(s).ok());
+            let version_history = serde_json::from_str(&row.version_history).unwrap_or_default();
             rules.push(MockRule {
                 id: row.id,
                 name: row.name,
@@ -346,11 +379,11 @@ impl InterceptStoreBackend for SqliteInterceptStore {
                 created_at: parse_timestamp(row.created_at),
                 updated_at: parse_timestamp(row.updated_at),
                 hit_count: row.hit_count as u64,
-                expiration: None,
-                version: 1,
-                version_history: Vec::new(),
-                response_schema: None,
-                response_script: None,
+                expiration,
+                version: row.version.max(1) as u32,
+                version_history,
+                response_schema: row.response_schema,
+                response_script: row.response_script,
                 device_id: row.device_id,
             });
         }
@@ -680,23 +713,28 @@ impl InterceptStoreBackend for SqliteInterceptStore {
         }
 
         if let Some(throttle) = import.get("throttle") {
-            if let Some((profile, enabled)) = throttle.as_object().and_then(|obj| {
-                let name = obj.get("name")?.as_str()?;
-                let profile = ThrottleProfile {
-                    name: name.to_string(),
-                    download_bps: obj.get("download_bps")?.as_u64()?,
-                    upload_bps: obj.get("upload_bps")?.as_u64()?,
-                    latency_ms: obj.get("latency_ms")?.as_u64()?,
-                    jitter_ms: obj.get("jitter_ms")?.as_u64()?,
-                    packet_loss_percent: obj.get("packet_loss_percent")?.as_u64()? as u8,
-                    device_id: obj
-                        .get("device_id")
-                        .and_then(|v| v.as_str())
-                        .map(|s| s.to_string()),
-                };
-                let enabled = obj.get("enabled")?.as_bool()?;
-                Some((profile, enabled))
-            }) {
+            let parsed: Option<(ThrottleProfile, bool)> =
+                serde_json::from_value(throttle.clone()).ok().or_else(|| {
+                    // Fallback for legacy object format `{ name, ..., enabled }`.
+                    throttle.as_object().and_then(|obj| {
+                        let name = obj.get("name")?.as_str()?;
+                        let profile = ThrottleProfile {
+                            name: name.to_string(),
+                            download_bps: obj.get("download_bps")?.as_u64()?,
+                            upload_bps: obj.get("upload_bps")?.as_u64()?,
+                            latency_ms: obj.get("latency_ms")?.as_u64()?,
+                            jitter_ms: obj.get("jitter_ms")?.as_u64()?,
+                            packet_loss_percent: obj.get("packet_loss_percent")?.as_u64()? as u8,
+                            device_id: obj
+                                .get("device_id")
+                                .and_then(|v| v.as_str())
+                                .map(|s| s.to_string()),
+                        };
+                        let enabled = obj.get("enabled")?.as_bool()?;
+                        Some((profile, enabled))
+                    })
+                });
+            if let Some((profile, enabled)) = parsed {
                 self.save_throttle_profile(&profile, enabled).await?;
             }
         }

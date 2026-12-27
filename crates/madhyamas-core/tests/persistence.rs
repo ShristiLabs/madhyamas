@@ -230,6 +230,7 @@ fn make_entry(session_id: &str) -> TrafficEntry {
             m.insert("Accept".to_string(), "application/json".to_string());
             m
         },
+        raw_headers: Vec::new(),
         body: Some(b"hello world".to_vec()),
         content_type: Some("text/plain".to_string()),
         http_version: Some("HTTP/1.1".to_string()),
@@ -239,6 +240,7 @@ fn make_entry(session_id: &str) -> TrafficEntry {
         status_code: 200,
         status_message: Some("OK".to_string()),
         headers: HashMap::new(),
+        raw_headers: Vec::new(),
         body: Some(b"response body".to_vec()),
         content_type: Some("application/json".to_string()),
         duration_ms: 42,
@@ -360,6 +362,7 @@ async fn test_pg_tiered_body_storage() {
         host: "example.com".to_string(),
         path: "/upload".to_string(),
         headers: HashMap::new(),
+        raw_headers: Vec::new(),
         body: Some(large_body.clone()),
         content_type: Some("application/octet-stream".to_string()),
         http_version: Some("HTTP/1.1".to_string()),
